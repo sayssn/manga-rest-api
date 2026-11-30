@@ -153,30 +153,20 @@ test("refresh=1 is no-store", async () => {
   assert.strictEqual(handlerRes.headers.get("Cache-Control"), "no-store");
 });
 
-test("novel route uses req not request", async (t) => {
+test("novel route is removed and returns 404 without proxying", async (t) => {
   const origFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = origFetch; });
 
-  let fetchHeaders = null;
-  globalThis.fetch = async (url, options) => {
-    fetchHeaders = options?.headers;
-    return {
-      ok: true,
-      status: 200,
-      headers: new Headers({ "cache-control": "public, max-age=300" }),
-      json: async () => ({ status: "success", novels: [] }),
-    };
+  let fetchCalled = false;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    throw new Error("Should not proxy novel requests");
   };
 
-  const req = new Request("https://api.example.com/api/novel/sakuranovel/latest", {
-    headers: { "user-agent": "DeiManga-Novel-Test-UA" },
-  });
-
+  const req = new Request("https://api.example.com/api/novel/sakuranovel/latest");
   const res = await handler(req);
-  assert.strictEqual(res.status, 200);
-  const data = await res.json();
-  assert.strictEqual(data.status, "success");
-  assert.strictEqual(fetchHeaders?.["User-Agent"], "DeiManga-Novel-Test-UA");
+  assert.strictEqual(res.status, 404);
+  assert.strictEqual(fetchCalled, false);
 });
 
 test("fetchHtml aborts after 8000ms", async (t) => {

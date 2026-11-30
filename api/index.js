@@ -2867,12 +2867,6 @@ const NimegamiAnime = {
   },
 };
 
-// ============================================================================
-// LIGHT NOVEL PROVIDERS (Direct Upstream Scraper - SakuraNovel)
-// ============================================================================
-// SakuraNovel provider engine is imported from ./sakuranovel-provider.js
-// It directly interfaces with SakuraNovel WordPress REST API without konkon.id
-
 // ----------------------------------------------------------------------------
 // Main Handler
 // ----------------------------------------------------------------------------
@@ -2901,13 +2895,12 @@ async function handleRequest(req, url, path, isRefresh) {
   // Health / Root
   if (path === "/" || path === "/health") {
     return jsonResponse({
-      name: "DeiManga REST API (Manga, Anime & Novel)",
+      name: "DeiManga REST API (Manga & Anime)",
       platform: "Vercel Edge (Singapore)",
       status: "operational",
       uptime: "healthy",
       manga_providers: ["komikindo", "bacakomik", "komiku"],
       anime_providers: ["samehadaku", "otakudesu", "animeindo", "kuramanime", "nimegami"],
-      novel_providers: ["sakuranovel"],
       endpoints: [
         "/api/:provider/search?q=:query",
         "/api/:provider/latest?page=:page",
@@ -2918,17 +2911,15 @@ async function handleRequest(req, url, path, isRefresh) {
         "/api/:provider/manga/:slug",
         "/api/:provider/chapters/:slug",
         "/api/:provider/chapter/:chapterSlug",
+        "/api/anime/search?q=:query",
+        "/api/anime/catalog?page=:page",
+        "/api/anime/schedule",
         "/api/anime/:provider/search?q=:query",
         "/api/anime/:provider/latest?page=:page",
+        "/api/anime/:provider/catalog?page=:page",
         "/api/anime/:provider/detail/:slug",
         "/api/anime/:provider/episode/:slug",
         "/api/anime/:provider/feed",
-        "/api/novel/:provider/latest?page=:page",
-        "/api/novel/:provider/popular?page=:page",
-        "/api/novel/trending?period=mingguan&limit=10",
-        "/api/novel/:provider/search?q=:query",
-        "/api/novel/:provider/detail/:id",
-        "/api/novel/:provider/chapter/:id",
         "/:provider/* (Raw Proxy)",
       ],
       timestamp: new Date().toISOString(),
@@ -3308,27 +3299,6 @@ async function handleRequest(req, url, path, isRefresh) {
     }
 
     return jsonResponse({ error: "Anime endpoint not found" }, 404);
-  }
-
-  // ==========================================================================
-  // LIGHT NOVEL API ROUTES (/api/novel/...) -> Edge Worker Proxy
-  // ==========================================================================
-  if (path.startsWith("/api/novel/")) {
-    try {
-      const edgeUrl = new URL(path + url.search, "https://deimanga-proxy.saysnain.workers.dev");
-      const edgeRes = await fetch(edgeUrl.toString(), {
-        headers: {
-          "Accept": "application/json",
-          "User-Agent": req.headers.get("user-agent") || "DeiManga-Vercel-Edge",
-        },
-      });
-      const data = await edgeRes.json();
-      return jsonResponse(data, edgeRes.status, {
-        "Cache-Control": edgeRes.headers.get("cache-control") || "public, max-age=300",
-      });
-    } catch (err) {
-      return jsonResponse({ error: "Edge novel proxy failed", message: err.message }, 502);
-    }
   }
 
   // ==========================================================================

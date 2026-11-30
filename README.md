@@ -1,6 +1,6 @@
-# DeiManga REST API (Manga, Anime & Light Novel)
+# DeiManga REST API (Manga & Anime)
 
-A high-performance, lightweight REST API gateway for Indonesian **Manga**, **Anime**, and **Light Novel** providers running on **Vercel Edge (Singapore - `sin1`)** with in-memory + CDN edge caching (`stale-while-revalidate`) and `AsyncLocalStorage`-isolated request contexts.
+A high-performance, lightweight REST API gateway for Indonesian **Manga** and **Anime** providers running on **Vercel Edge (Singapore - `sin1`)** with in-memory + CDN edge caching (`stale-while-revalidate`) and `AsyncLocalStorage`-isolated request contexts.
 
 ## Status
 
@@ -12,7 +12,6 @@ A high-performance, lightweight REST API gateway for Indonesian **Manga**, **Ani
 | Status | Operational |
 | Manga Providers | 3 (`komikindo`, `bacakomik`, `komiku`) |
 | Anime Providers | 5 (`samehadaku`, `otakudesu`, `animeindo`, `kuramanime`, `nimegami`) |
-| Novel Providers | 1 (`sakuranovel`, routed via `deimanga-proxy` Cloudflare Edge) |
 | API Format | JSON |
 | Direct Streaming | Pixeldrain MP4, ODCloud MP4, Filedon Cloudflare R2, Vidhide HLS |
 
@@ -139,31 +138,16 @@ Example: `/api/anime/otakudesu/episode?url=https%3A%2F%2Fotakudesu.blog%2Fepisod
 
 ---
 
-## Light Novel Endpoints (Cloudflare Edge Proxy)
-
-All `/api/novel/*` requests are proxied to the `deimanga-proxy` Cloudflare Edge Worker (`https://deimanga-proxy.saysnain.workers.dev`) with Vercel CDN `Cache-Control` headers preserved.
-
-| Endpoint | Description |
-| --- | --- |
-| `GET /api/novel/:provider/latest?page=:page` | Latest novel updates (`sakuranovel`) |
-| `GET /api/novel/:provider/popular?page=:page` | Popular novels |
-| `GET /api/novel/trending?period=mingguan&limit=10` | Trending novels |
-| `GET /api/novel/:provider/search?q=:query` | Search novels (supports optional `genre`) |
-| `GET /api/novel/:provider/detail/:id` | Novel detail & chapter list |
-| `GET /api/novel/:provider/chapter/:id` | Novel chapter content |
-
----
-
 ## Supported Provider Matrix
 
-| Feature | KomikIndo | BacaKomik | Komiku | Samehadaku | Otakudesu | AnimeIndo | Kuramanime | Nimegami | SakuraNovel |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Category | Manga | Manga | Manga | Anime | Anime | Anime | Anime | Anime | Novel |
-| Search | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Feed / Latest | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Catalog / Schedule | - | - | - | - | ✓ (Schedule & Catalog) | ✓ (Catalog) | - | - | ✓ (Popular/Trending) |
-| Detail & List | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Reader / Streams | ✓ | ✓ | ✓ | ✓ (Direct MP4) | ✓ (Direct MP4) | ✓ (HLS / MP4) | ✓ | ✓ | ✓ |
+| Feature | KomikIndo | BacaKomik | Komiku | Samehadaku | Otakudesu | AnimeIndo | Kuramanime | Nimegami |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Category | Manga | Manga | Manga | Anime | Anime | Anime | Anime | Anime |
+| Search | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Feed / Latest | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Catalog / Schedule | - | - | - | - | ✓ (Schedule & Catalog) | ✓ (Catalog) | - | - |
+| Detail & List | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Reader / Streams | ✓ | ✓ | ✓ | ✓ (Direct MP4) | ✓ (Direct MP4) | ✓ (HLS / MP4) | ✓ | ✓ |
 
 ---
 
@@ -176,11 +160,10 @@ Client Application / Mobile App
   DeiManga REST API (Vercel Edge Singapore)
              │
      ┌───────┴───────┐
-  Manga & Anime    Novel (/api/novel/*)
+  Success          Failure
      │               │
      ▼               ▼
-Direct Edge     deimanga-proxy
-Scrapers        (Cloudflare Workers)
+Return JSON     Internal Backend Scraper Fallback
 ```
 
 ## Deployment
@@ -189,6 +172,6 @@ Pushes to the `main` branch automatically trigger Vercel deployment:
 
 ```bash
 git add .
-git commit -m "docs: update README with anime, novel, and catalog endpoints"
+git commit -m "feat: update manga and anime endpoints"
 git push origin main
 ```
