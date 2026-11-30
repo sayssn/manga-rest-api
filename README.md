@@ -1,24 +1,32 @@
-# DeiManga REST API (Manga & Anime)
+# DeiManga REST API (Manga, Anime & Light Novel)
 
-A high-performance, lightweight REST API gateway for Indonesian Manga & Anime providers running on **Vercel Edge (Singapore - sin1)** with in-memory caching and sub-100ms response times.
+A high-performance, lightweight REST API gateway for Indonesian **Manga**, **Anime**, and **Light Novel** providers running on **Vercel Edge (Singapore - `sin1`)** with in-memory + CDN edge caching (`stale-while-revalidate`) and `AsyncLocalStorage`-isolated request contexts.
 
 ## Status
 
 | Property | Value |
 | --- | --- |
 | Name | DeiManga REST API |
-| Platform | Vercel Edge Runtime |
+| Platform | Vercel Edge / Serverless Runtime |
 | Primary Region | Singapore (`sin1`) |
 | Status | Operational |
 | Manga Providers | 3 (`komikindo`, `bacakomik`, `komiku`) |
-| Anime Providers | 3 (`samehadaku`, `otakudesu`, `animeindo`) |
+| Anime Providers | 5 (`samehadaku`, `otakudesu`, `animeindo`, `kuramanime`, `nimegami`) |
+| Novel Providers | 1 (`sakuranovel`, routed via `deimanga-proxy` Cloudflare Edge) |
 | API Format | JSON |
-| Direct Streaming | Pixeldrain MP4, Filedon Cloudflare R2, Vidhide HLS |
+| Direct Streaming | Pixeldrain MP4, ODCloud MP4, Filedon Cloudflare R2, Vidhide HLS |
 
 ## Base URL
 
 ```text
 https://deimanga-rest-api.vercel.app
+```
+
+### Health Check
+
+```http
+GET /
+GET /health
 ```
 
 ---
@@ -69,160 +77,97 @@ GET /api/:provider/chapter/:chapterSlug
 ```http
 GET /:provider/*
 ```
+Supports `/komikindo/*`, `/bacakomik/*`, and `/komiku/*`.
 
 ---
 
 ## Anime Endpoints
 
-Replace `:provider` with `samehadaku`, `otakudesu`, or `animeindo`.
+Replace `:provider` with `samehadaku`, `otakudesu`, `animeindo`, `kuramanime`, or `nimegami`.
+Pass `?refresh=1` (or `?refresh=true`) on supported endpoints to bypass cache.
 
-### 1. Latest Anime Updates
+### 1. Multi-Provider Anime Search
+Concurrent search across `otakudesu`, `animeindo`, and `samehadaku`:
+```http
+GET /api/anime/search?q=:query
+GET /api/anime/all/search?q=:query
+```
+
+### 2. Anime Catalog (Single & Multi-Provider)
+```http
+GET /api/anime/catalog?page=:page&provider=:provider&status=:status&format=:format&genre=:genre
+GET /api/anime/all/catalog?page=:page&provider=:provider&status=:status&format=:format&genre=:genre
+GET /api/anime/:provider/catalog?page=:page&status=:status&format=:format&genre=:genre
+```
+
+### 3. Live Airing Schedule
+Scrapes live ongoing pages from Otakudesu, filters concluded series, and returns WIB `today` + grouped day schedules (`senin`–`minggu`, `random`):
+```http
+GET /api/anime/schedule
+```
+
+### 4. Latest Anime Updates
 ```http
 GET /api/anime/:provider/latest?page=:page
 ```
 Example: `/api/anime/otakudesu/latest?page=1`
 
-Response:
-```json
-{
-  "status": "success",
-  "provider": "otakudesu",
-  "page": 1,
-  "total": 25,
-  "items": [
-    {
-      "sourceId": "ao-hako-s2-sub-indo",
-      "title": "Ao no Hako Season 2",
-      "coverImage": "https://otakudesu.blog/wp-content/uploads/2026/10/160267.jpg",
-      "latestEpisode": "Episode 2",
-      "type": "TV"
-    }
-  ]
-}
-```
-
-### 2. Anime Feed (Featured, Latest, Ongoing, Popular)
+### 5. Anime Feed (Featured, Latest, Ongoing, Popular)
 ```http
 GET /api/anime/:provider/feed
 ```
 Example: `/api/anime/animeindo/feed`
 
-### 3. Search Anime
+### 6. Provider Search
 ```http
 GET /api/anime/:provider/search?q=:query
 ```
 Example: `/api/anime/otakudesu/search?q=ao+no+hako`
 
-### 4. Anime Detail & Episode List
+### 7. Anime Detail & Episode List
 ```http
 GET /api/anime/:provider/detail/:slug
 ```
 Example: `/api/anime/otakudesu/detail/ao-hako-s2-sub-indo`
 
-Response:
-```json
-{
-  "status": "success",
-  "provider": "otakudesu",
-  "data": {
-    "sourceId": "ao-hako-s2-sub-indo",
-    "provider": "otakudesu",
-    "title": "Ao no Hako Season 2",
-    "japaneseTitle": "アオのハコ Season2",
-    "synopsis": "Second season of Ao no Hako.",
-    "coverImage": "https://otakudesu.blog/wp-content/uploads/2026/10/160267.jpg",
-    "status": "Ongoing",
-    "type": "TV",
-    "rating": 7.4,
-    "genres": ["Love Polygon", "School", "Shounen", "Team Sports"],
-    "episodes": [
-      {
-        "episodeNumber": 1,
-        "episodeLabel": "Episode 1",
-        "providerEpisodeUrl": "https://otakudesu.blog/episode/anh-s2-episode-1-sub-indo/"
-      },
-      {
-        "episodeNumber": 2,
-        "episodeLabel": "Episode 2",
-        "providerEpisodeUrl": "https://otakudesu.blog/episode/anh-s2-episode-2-sub-indo/"
-      }
-    ]
-  }
-}
-```
-
-### 5. Episode Stream Sources
+### 8. Episode Stream Sources
 ```http
 GET /api/anime/:provider/episode/:slug
 GET /api/anime/:provider/episode?url=:providerEpisodeUrl
 ```
 Example: `/api/anime/otakudesu/episode?url=https%3A%2F%2Fotakudesu.blog%2Fepisode%2Fanh-s2-episode-1-sub-indo%2F`
 
-Response:
-```json
-{
-  "status": "success",
-  "provider": "otakudesu",
-  "episode": "https://otakudesu.blog/episode/anh-s2-episode-1-sub-indo/",
-  "total": 4,
-  "streams": [
-    {
-      "server": "Pixeldrain 1080P (Direct)",
-      "type": "mp4",
-      "url": "https://pixeldrain.com/api/file/gtDYDNpn",
-      "quality": "1080p",
-      "isEmbed": false,
-      "headers": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-      }
-    },
-    {
-      "server": "Pixeldrain 720P (Direct)",
-      "type": "mp4",
-      "url": "https://pixeldrain.com/api/file/GvcxyGjX",
-      "quality": "720p",
-      "isEmbed": false,
-      "headers": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-      }
-    },
-    {
-      "server": "Filedon 720P (Direct)",
-      "type": "mp4",
-      "url": "https://pub-2e9...r2.cloudflarestorage.com/...mp4",
-      "quality": "720p",
-      "isEmbed": false
-    },
-    {
-      "server": "Vidhide 720P (HLS)",
-      "type": "m3u8",
-      "url": "https://vidhidepro.com/v/...",
-      "quality": "720p",
-      "isEmbed": true
-    }
-  ]
-}
-```
+---
+
+## Light Novel Endpoints (Cloudflare Edge Proxy)
+
+All `/api/novel/*` requests are proxied to the `deimanga-proxy` Cloudflare Edge Worker (`https://deimanga-proxy.saysnain.workers.dev`) with Vercel CDN `Cache-Control` headers preserved.
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/novel/:provider/latest?page=:page` | Latest novel updates (`sakuranovel`) |
+| `GET /api/novel/:provider/popular?page=:page` | Popular novels |
+| `GET /api/novel/trending?period=mingguan&limit=10` | Trending novels |
+| `GET /api/novel/:provider/search?q=:query` | Search novels (supports optional `genre`) |
+| `GET /api/novel/:provider/detail/:id` | Novel detail & chapter list |
+| `GET /api/novel/:provider/chapter/:id` | Novel chapter content |
 
 ---
 
 ## Supported Provider Matrix
 
-| Feature | KomikIndo | BacaKomik | Komiku | Samehadaku | Otakudesu | AnimeIndo |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Category | Manga | Manga | Manga | Anime | Anime | Anime |
-| Search | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Latest Updates | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Detail & Item Info | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Chapters / Episodes | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Reader / Streams | ✓ | ✓ | ✓ | ✓ (Direct MP4) | ✓ (Direct MP4) | ✓ (HLS / MP4) |
-| Pixeldrain Unthrottled | - | - | - | ✓ | ✓ | - |
+| Feature | KomikIndo | BacaKomik | Komiku | Samehadaku | Otakudesu | AnimeIndo | Kuramanime | Nimegami | SakuraNovel |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Category | Manga | Manga | Manga | Anime | Anime | Anime | Anime | Anime | Novel |
+| Search | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Feed / Latest | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Catalog / Schedule | - | - | - | - | ✓ (Schedule & Catalog) | ✓ (Catalog) | - | - | ✓ (Popular/Trending) |
+| Detail & List | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Reader / Streams | ✓ | ✓ | ✓ | ✓ (Direct MP4) | ✓ (Direct MP4) | ✓ (HLS / MP4) | ✓ | ✓ | ✓ |
 
 ---
 
 ## Reliability & Fallback Strategy
-
-Mobile clients and backend applications consume this API as the primary Singapore-edge gateway while preserving internal fallback scrapers in case of upstream maintenance:
 
 ```text
 Client Application / Mobile App
@@ -231,17 +176,19 @@ Client Application / Mobile App
   DeiManga REST API (Vercel Edge Singapore)
              │
      ┌───────┴───────┐
-  Success          Failure
+  Manga & Anime    Novel (/api/novel/*)
      │               │
      ▼               ▼
-Return JSON     Internal Backend Scraper Fallback
+Direct Edge     deimanga-proxy
+Scrapers        (Cloudflare Workers)
 ```
 
 ## Deployment
 
 Pushes to the `main` branch automatically trigger Vercel deployment:
+
 ```bash
 git add .
-git commit -m "feat: add anime providers (samehadaku, otakudesu, animeindo)"
+git commit -m "docs: update README with anime, novel, and catalog endpoints"
 git push origin main
 ```
