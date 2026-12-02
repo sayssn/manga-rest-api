@@ -2900,7 +2900,7 @@ async function handleRequest(req, url, path, isRefresh) {
       status: "operational",
       uptime: "healthy",
       manga_providers: ["komikindo", "bacakomik", "komiku"],
-      anime_providers: ["samehadaku", "otakudesu", "animeindo", "kuramanime", "nimegami"],
+      anime_providers: ["otakudesu", "samehadaku", "nimegami", "kuramanime", "animeindo"],
       endpoints: [
         "/api/:provider/search?q=:query",
         "/api/:provider/latest?page=:page",
@@ -3020,8 +3020,8 @@ async function handleRequest(req, url, path, isRefresh) {
     // A-MultiCatalog. Multi-Provider or Default Anime Catalog -> /api/anime/catalog
     if (path === "/api/anime/catalog" || path === "/api/anime/all/catalog") {
       const providerParam = url.searchParams.get("provider");
-      const providerName = providerParam && providerParam !== "all" ? providerParam : "animeindo";
-      const provider = getAnimeProvider(providerName) || AnimeIndoAnime;
+      const providerName = providerParam && providerParam !== "all" ? providerParam : "otakudesu";
+      const provider = getAnimeProvider(providerName) || OtakudesuAnime;
 
       const status = url.searchParams.get("status") || undefined;
       const format = url.searchParams.get("format") || undefined;
@@ -3060,8 +3060,8 @@ async function handleRequest(req, url, path, isRefresh) {
 
       const providers = [
         { name: "otakudesu", impl: OtakudesuAnime },
-        { name: "animeindo", impl: AnimeIndoAnime },
         { name: "samehadaku", impl: SamehadakuAnime },
+        { name: "nimegami", impl: NimegamiAnime },
       ];
       const results = await Promise.allSettled(
         providers.map((p) => p.impl.search(q, 1).catch(() => []))
