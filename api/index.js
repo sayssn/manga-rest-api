@@ -1716,34 +1716,86 @@ const OtakudesuAnime = {
   async getCatalog(page = 1, options = {}) {
     const status = (options.status || "").toLowerCase();
     const isCompleted = status === "completed" || status === "tamat";
-    const path = isCompleted ? "/complete-anime" : "/ongoing-anime";
-    const url = page > 1 ? `${this.baseUrl}${path}/page/${page}/` : `${this.baseUrl}${path}/`;
-    const html = await fetchHtml(url);
-    const items = [];
-    const itemRegex = /<li[^>]*>[\s\S]*?<div class=['"]detpost['"]>([\s\S]*?)<\/li>/gi;
-    let match;
+    const isOngoingOnly = status === "ongoing";
 
-    while ((match = itemRegex.exec(html)) !== null) {
-      const block = match[1];
-      const hrefMatch = /href=['"]([^'"]+)['"]/i.exec(block);
-      const titleMatch = /<h2 class=['"]jdlflm['"][^>]*>([^<]+)<\/h2>/i.exec(block);
-      const imgMatch = /<img[^>]+src=['"]([^'"]+)['"]/i.exec(block);
-      const epMatch = /<div class=['"]epz['"][^>]*>([\s\S]*?)<\/div>/i.exec(block);
+    const parseDetpostList = (html, statusLabel) => {
+      const parsed = [];
+      const itemRegex = /<li[^>]*>[\s\S]*?<div class=['"]detpost['"]>([\s\S]*?)<\/li>/gi;
+      let match;
+      while ((match = itemRegex.exec(html)) !== null) {
+        const block = match[1];
+        const hrefMatch = /href=['"]([^'"]+)['"]/i.exec(block);
+        const titleMatch = /<h2 class=['"]jdlflm['"][^>]*>([^<]+)<\/h2>/i.exec(block);
+        const imgMatch = /<img[^>]+src=['"]([^'"]+)['"]/i.exec(block);
+        const epMatch = /<div class=['"]epz['"][^>]*>([\s\S]*?)<\/div>/i.exec(block);
+        if (hrefMatch && titleMatch) {
+          const epClean = epMatch ? epMatch[1].replace(/<[^>]+>/g, "").trim() : undefined;
+          parsed.push({
+            sourceId: parseSlug(hrefMatch[1]),
+            title: cleanAnimeTitle(titleMatch[1]),
+            coverImage: sanitizeCover(imgMatch?.[1]),
+            latestEpisode: epClean,
+            type: "TV",
+            status: statusLabel,
+            provider: "otakudesu",
+          });
+        }
+      }
+      return parsed;
+    };
 
-      if (hrefMatch && titleMatch) {
-        const epClean = epMatch ? epMatch[1].replace(/<[^>]+>/g, "").trim() : undefined;
-        items.push({
-          sourceId: parseSlug(hrefMatch[1]),
-          title: cleanAnimeTitle(titleMatch[1]),
-          coverImage: sanitizeCover(imgMatch?.[1]),
-          latestEpisode: epClean,
-          type: "TV",
-          status: isCompleted ? "Completed" : "Ongoing",
-          provider: "otakudesu",
-        });
+    const extractMaxPage = (html) => {
+      let maxP = 1;
+      const re = /\/page\/(\d+)\//gi;
+      let m;
+      while ((m = re.exec(html)) !== null) {
+        const n = parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxP && n < 500) maxP = n;
+      }
+      return maxP;
+    };
+
+    if (isCompleted) {
+      const url = page > 1 ? `${this.baseUrl}/complete-anime/page/${page}/` : `${this.baseUrl}/complete-anime/`;
+      const html = await fetchHtml(url);
+      return parseDetpostList(html, "Completed");
+    }
+
+    // Try ongoing-anime first
+    let ongoingItems = [];
+    try {
+      const url = page > 1 ? `${this.baseUrl}/ongoing-anime/page/${page}/` : `${this.baseUrl}/ongoing-anime/`;
+      const html = await fetchHtml(url);
+      if (page === 1) {
+        const maxOngoing = extractMaxPage(html);
+        if (maxOngoing >= 1) setCached("otakudesu:ongoing:maxpage", maxOngoing, 600);
+      }
+      ongoingItems = parseDetpostList(html, "Ongoing");
+    } catch {
+      ongoingItems = [];
+    }
+
+    if (ongoingItems.length > 0 || isOngoingOnly) {
+      return ongoingItems;
+    }
+
+    // When status is "all"/empty and ongoing pages are exhausted, seamlessly continue into /complete-anime
+    let maxOngoing = getCached("otakudesu:ongoing:maxpage");
+    if (!maxOngoing) {
+      try {
+        const p1Html = await fetchHtml(`${this.baseUrl}/ongoing-anime/`);
+        maxOngoing = extractMaxPage(p1Html);
+        if (maxOngoing >= 1) setCached("otakudesu:ongoing:maxpage", maxOngoing, 600);
+      } catch {
+        maxOngoing = 4;
       }
     }
-    return items;
+    const completePage = Math.max(1, page - maxOngoing);
+    const completeUrl = completePage > 1
+      ? `${this.baseUrl}/complete-anime/page/${completePage}/`
+      : `${this.baseUrl}/complete-anime/`;
+    const completeHtml = await fetchHtml(completeUrl);
+    return parseDetpostList(completeHtml, "Completed");
   },
 };
 
