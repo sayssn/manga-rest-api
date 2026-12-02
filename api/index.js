@@ -129,7 +129,27 @@ function sanitizeCover(url) {
   if (!url) return undefined;
   let clean = url.trim();
   if (clean.startsWith("//")) clean = `https:${clean}`;
-  return clean.replace(/\?.*$/, "");
+  clean = clean.replace(/\?.*$/, "");
+  if (!clean || /\/wp-content\/uploads\/?$/i.test(clean) || clean.endsWith("/")) return undefined;
+  return clean;
+}
+
+function decodeHtmlEntities(text) {
+  if (!text) return text;
+  return String(text)
+    .replace(/&#8211;|&ndash;/gi, "–")
+    .replace(/&#8212;|&mdash;/gi, "—")
+    .replace(/&#8216;|&#8217;|&lsquo;|&rsquo;/gi, "'")
+    .replace(/&#8220;|&#8221;|&ldquo;|&rdquo;/gi, '"')
+    .replace(/&#038;|&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, num) => {
+      const code = parseInt(num, 10);
+      return Number.isFinite(code) ? String.fromCharCode(code) : "";
+    });
 }
 
 const ID_MONTHS = {
@@ -979,7 +999,9 @@ const SamehadakuAnime = {
       }
     }
 
-    let synopsisText = synopsisMatch ? synopsisMatch[1].replace(/<[^>]+>/g, "").trim() : undefined;
+    let synopsisText = synopsisMatch
+      ? decodeHtmlEntities(synopsisMatch[1].replace(/<[^>]+>/g, "")).trim()
+      : undefined;
     // Cross-enrich synopsis or genres from AnimeIndo if Samehadaku page was blocked by Cloudflare or lacked text
     if (!synopsisText || genres.length === 0) {
       try {
@@ -1046,7 +1068,7 @@ const SamehadakuAnime = {
     return {
       sourceId: parseSlug(slug),
       provider: "samehadaku",
-      title: titleMatch ? cleanAnimeTitle(titleMatch[1]) : parseSlug(slug),
+      title: titleMatch ? cleanAnimeTitle(decodeHtmlEntities(titleMatch[1])) : parseSlug(slug),
       synopsis: synopsisText,
       coverImage: sanitizeCover(imgMatch?.[1]),
       status: /ongoing/i.test(html) ? "Ongoing" : "Completed",
@@ -1202,14 +1224,17 @@ const OtakudesuAnime = {
       const titleMatch = /<h2 class=['"]jdlflm['"][^>]*>([^<]+)<\/h2>/i.exec(block);
       const imgMatch = /<img[^>]+src=['"]([^'"]+)['"]/i.exec(block);
       const epMatch = /<div class=['"]epz['"][^>]*>([\s\S]*?)<\/div>/i.exec(block);
+      const dateMatch = /<div class=['"]newnime['"][^>]*>([^<]+)<\/div>/i.exec(block);
 
       if (hrefMatch && titleMatch) {
         const epClean = epMatch ? epMatch[1].replace(/<[^>]+>/g, "").trim() : undefined;
+        const releaseDate = dateMatch ? dateMatch[1].trim() : undefined;
         items.push({
           sourceId: parseSlug(hrefMatch[1]),
           title: cleanAnimeTitle(titleMatch[1]),
           coverImage: sanitizeCover(imgMatch?.[1]),
           latestEpisode: epClean,
+          releaseDate,
           type: "TV",
         });
       }
@@ -2696,7 +2721,17 @@ const NimegamiAnime = {
     const pagePath = page > 1 ? `/page/${page}` : "";
     const url = `${this.baseUrl}${pagePath}/?s=${encodeURIComponent(query)}&post_type=anime`;
     const html = await fetchHtml(url);
-    return this.parseSearchHtml(html);
+    const items = this.parseSearchHtml(html);
+    const qTokens = String(query || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+    if (qTokens.length === 0) return items;
+    return items.filter((item) => {
+      const hay = `${item.title || ""} ${item.sourceId || ""}`.toLowerCase().replace(/[^a-z0-9\s]/g, " ");
+      return qTokens.some((tok) => hay.includes(tok));
+    });
   },
 
   async getDetail(slug) {
@@ -2719,8 +2754,9 @@ const NimegamiAnime = {
     const pRegex = /<p[^>]*>([\s\S]*?)<\/p>/gi;
     let pMatch;
     while ((pMatch = pRegex.exec(html)) !== null) {
-      const text = pMatch[1].replace(/<[^>]+>/g, "").trim();
-      if (text.length > 50 && !/server streaming|download aj dlu/i.test(text) && !synopsis) {
+      const text = decodeHtmlEntities(pMatch[1].replace(/<[^>]+>/g, "")).trim();
+      const isNavBoilerplate = /berandajelajah|memuat halaman|nimegami adalah situs|riwayat nontonbookmark/i.test(text);
+      if (text.length > 50 && !isNavBoilerplate && !/server streaming|download aj dlu/i.test(text) && !synopsis) {
         synopsis = text;
         break;
       }
@@ -3113,7 +3149,6 @@ async function handleRequest(req, url, path, isRefresh) {
       const providers = [
         { name: "otakudesu", impl: OtakudesuAnime },
         { name: "samehadaku", impl: SamehadakuAnime },
-        { name: "nimegami", impl: NimegamiAnime },
       ];
       const results = await Promise.allSettled(
         providers.map((p) => p.impl.search(q, 1).catch(() => []))
