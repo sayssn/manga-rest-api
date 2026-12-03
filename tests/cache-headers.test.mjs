@@ -6,6 +6,8 @@ import handler, {
   fetchHtml,
   inFlightHtml,
   htmlCache,
+  canonicalAnimeKey,
+  mergeAnimeItems,
 } from "../api/index.js";
 
 test("each route class maps to its header", () => {
@@ -242,4 +244,74 @@ test("fetchHtml in-flight deduplication and 60s memoization", async (t) => {
   const resCached = await fetchHtml(testUrl);
   assert.strictEqual(resCached, "<html>deduped</html>");
   assert.strictEqual(fetchCount, 1, "fetchHtml must serve from 60s cache");
+});
+
+test("canonicalAnimeKey & mergeAnimeItems merge cross-provider duplicates without collapsing distinct entries", () => {
+  assert.strictEqual(
+    canonicalAnimeKey("Bleach: Thousand-Year Blood War - The Calamity"),
+    canonicalAnimeKey("Bleach: Sennen Kessen-hen - Kashin-tan Part 4")
+  );
+  assert.strictEqual(
+    canonicalAnimeKey("Dan Da Dan 2nd Season"),
+    canonicalAnimeKey("Dandadan Season 2")
+  );
+  assert.notStrictEqual(
+    canonicalAnimeKey("Bleach"),
+    canonicalAnimeKey("Bleach: Sennen Kessen-hen")
+  );
+  assert.notStrictEqual(
+    canonicalAnimeKey("Bleach"),
+    canonicalAnimeKey("Bleach Movie 1: Memories of Nobody")
+  );
+
+  const merged = mergeAnimeItems(
+    [
+      { provider: "sokuja", sourceId: "bleach-sennen-kessen-hen-kashin-tan-part-4", title: "Bleach: Sennen Kessen-hen - Kashin-tan Part 4", coverImage: "https://sokuja.uk/c4.jpg" },
+      { provider: "otakudesu", sourceId: "bleach-kashin-tan-sub-indo", title: "Bleach: Sennen Kessen-hen – Kashin-tan", coverImage: "https://otakudesu.blog/c4.jpg", rating: 8.66 },
+      { provider: "animesail", sourceId: "bleach", title: "Bleach", coverImage: "https://images.anisail.com/bleach.jpg" },
+      { provider: "animesail", sourceId: "bleach-movie-1", title: "Bleach Movie 1: Memories of Nobody", type: "Movie", coverImage: "https://images.anisail.com/m1.jpg" },
+      { provider: "animasu", sourceId: "bleach-kashin-tan", title: "Bleach: Thousand-Year Blood War - The Calamity", coverImage: "https://animasu.love/c4.jpg" },
+    ],
+    "bleach"
+  );
+
+  assert.strictEqual(merged.length, 3, "Must keep Classic Bleach, TYBW Cour 4, and Movie 1 distinct");
+  assert.strictEqual(merged[0].title, "Bleach");
+  assert.strictEqual(merged[0].provider, "animesail");
+
+  const cour4 = merged.find((x) => x.sourceId === "bleach-kashin-tan-sub-indo");
+  assert.ok(cour4, "Otakudesu must win primary priority for TYBW Cour 4");
+  assert.deepStrictEqual(
+    cour4.availableProviders.map((p) => p.provider),
+    ["otakudesu", "animasu", "sokuja"]
+  );
+});
+
+test("new anime provider routes map to expected cache headers and health endpoint lists them", async () => {
+  assert.strictEqual(
+    cacheHeadersFor("/api/anime/feed"),
+    "public, s-maxage=300, stale-while-revalidate=1800"
+  );
+  assert.strictEqual(
+    cacheHeadersFor("/api/anime/animesail/detail/bleach"),
+    "public, s-maxage=1800, stale-while-revalidate=86400"
+  );
+  assert.strictEqual(
+    cacheHeadersFor("/api/anime/sokuja/episode/ep-1"),
+    "public, s-maxage=900, stale-while-revalidate=3600"
+  );
+  assert.strictEqual(
+    cacheHeadersFor("/api/anime/animasu/catalog"),
+    "public, s-maxage=600, stale-while-revalidate=3600"
+  );
+  assert.strictEqual(
+    cacheHeadersFor("/api/anime/oploverz/search"),
+    "public, s-maxage=600, stale-while-revalidate=3600"
+  );
+
+  const healthRes = await handler(new Request("https://api.example.com/health"));
+  const health = await healthRes.json();
+  for (const prov of ["otakudesu", "samehadaku", "animesail", "animasu", "sokuja", "oploverz"]) {
+    assert.ok(health.anime_providers.includes(prov), `health must include ${prov}`);
+  }
 });
