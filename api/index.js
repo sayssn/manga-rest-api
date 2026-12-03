@@ -963,10 +963,15 @@ const SamehadakuAnime = {
       /<h1 class=['"]entry-title['"][^>]*>([^<]+)<\/h1>/i.exec(html) ||
       /<h1[^>]*>([^<]+)<\/h1>/i.exec(html);
 
-    const imgMatch =
-      /<img[^>]+class=['"][^'"]*object-cover[^'"]*['"][^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(html) ||
-      /<div class=['"]content-thumb['"][^>]*>[\s\S]*?<img[^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(html) ||
-      /<img[^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(html);
+    const imgCandidates = [
+      /<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]/i.exec(html)?.[1],
+      /<meta[^>]+content=['"]([^'"]+)['"][^>]+property=['"]og:image['"]/i.exec(html)?.[1],
+      /<div[^>]+class=['"][^'"]*(?:thumb|poster|content-thumb)[^'"]*['"][^>]*>[\s\S]*?<img[^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(html)?.[1],
+      /<img[^>]+class=['"][^'"]*object-cover[^'"]*['"][^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(html)?.[1],
+      /<img[^>]+(?:data-src|src)=['"]([^'"]+\.(?:jpg|jpeg|png|webp)(?:\?[^'"]*)?)['"][^>]+class=['"][^'"]*object-cover[^'"]*['"]/i.exec(html)?.[1],
+      /<img[^>]+(?:data-src|src)=['"](https?:\/\/[^'"]+\/wp-content\/uploads\/[^'"]+\.(?:jpg|jpeg|png|webp)(?:\?[^'"]*)?)['"]/i.exec(html)?.[1],
+    ];
+    const resolvedCover = imgCandidates.map((u) => sanitizeCover(u)).find(Boolean);
 
     const synopsisMatch =
       /<div[^>]+class=['"][^'"]*(?:desc mindes|sinopsis|entry-content|description)[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i.exec(html) ||
@@ -975,47 +980,37 @@ const SamehadakuAnime = {
       /<p class=['"]leading-relaxed['"][^>]*>([\s\S]*?)<\/p>/i.exec(html) ||
       /<div class=['"]entry-content['"][^>]*>([\s\S]*?)<\/div>/i.exec(html);
 
-    const ratingMatch = /Score\s*:\s*([0-9.]+)|Rating\s*:\s*([0-9.]+)/i.exec(html);
+    const ratingMatch =
+      /itemprop=['"]ratingValue['"][^>]*>\s*([0-9.]+)/i.exec(html) ||
+      /Score\s*:\s*([0-9.]+)|Rating\s*:\s*([0-9.]+)/i.exec(html);
     const yearMatch = /\b(19\d\d|20\d\d)\b/.exec(html);
 
     // Genres - Scope extraction to details before sidebar/aside/footer
     const genres = [];
     const mainSection = html.split(/<aside|<div[^>]+id=['"]sidebar|<div[^>]+class=['"][^'"]*sidebar|<footer/i)[0] || html;
     const genreBlockMatch =
-      /<div[^>]+class=['"][^'"]*(?:genre-info|genxed|infox|spe)[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i.exec(mainSection) ||
-      /<div class=['"]entry-content['"][^>]*>([\s\S]*?)<\/div>/i.exec(mainSection);
-    const genreSearchArea = genreBlockMatch ? genreBlockMatch[1] : mainSection;
-    const genreRegex = /<a[^>]+href=['"][^'"]*\/genres?\/[^'"]+['"][^>]*>([^<]+)<\/a>/gi;
-    let gMatch;
-    while ((gMatch = genreRegex.exec(genreSearchArea)) !== null) {
-      const g = gMatch[1].replace(/<[^>]+>/g, "").trim();
-      if (g && !genres.includes(g) && !/^(?:home|anime|daftar|all)$/i.test(g)) genres.push(g);
-    }
-    if (genres.length === 0) {
-      const tagRegex = /<a[^>]+rel=['"]tag['"][^>]*>([^<]+)<\/a>/gi;
-      while ((gMatch = tagRegex.exec(genreSearchArea)) !== null) {
-        const g = gMatch[1].replace(/<[^>]+>/g, "").trim();
-        if (g && !genres.includes(g) && !/^(?:home|anime|daftar|all)$/i.test(g)) genres.push(g);
+      /<div[^>]+class=['"][^'"]*(?:genre-info|genxed|infox|spe)[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i.exec(mainSection);
+    const collectGenresFrom = (area) => {
+      const genreRegex = /<a[^>]+href=['"][^'"]*\/genres?\/[^'"]+['"][^>]*>([\s\S]*?)<\/a>/gi;
+      let gMatch;
+      while ((gMatch = genreRegex.exec(area)) !== null) {
+        const g = decodeHtmlEntities(gMatch[1].replace(/<[^>]+>/g, "")).trim();
+        if (g && g.length <= 32 && !genres.includes(g) && !/^(?:home|anime|daftar|all|genre|genres)$/i.test(g)) genres.push(g);
       }
-    }
+      if (genres.length === 0) {
+        const tagRegex = /<a[^>]+rel=['"]tag['"][^>]*>([\s\S]*?)<\/a>/gi;
+        while ((gMatch = tagRegex.exec(area)) !== null) {
+          const g = decodeHtmlEntities(gMatch[1].replace(/<[^>]+>/g, "")).trim();
+          if (g && g.length <= 32 && !genres.includes(g) && !/^(?:home|anime|daftar|all|genre|genres)$/i.test(g)) genres.push(g);
+        }
+      }
+    };
+    if (genreBlockMatch) collectGenresFrom(genreBlockMatch[1]);
+    if (genres.length === 0) collectGenresFrom(mainSection);
 
     let synopsisText = synopsisMatch
       ? decodeHtmlEntities(synopsisMatch[1].replace(/<[^>]+>/g, "")).trim()
       : undefined;
-    // Cross-enrich synopsis or genres from AnimeIndo if Samehadaku page was blocked by Cloudflare or lacked text
-    if (!synopsisText || genres.length === 0) {
-      try {
-        const fallbackIndo = await AnimeIndoAnime.getDetail(cleanSlug).catch(() => null);
-        if (fallbackIndo) {
-          if (!synopsisText && fallbackIndo.synopsis) {
-            synopsisText = fallbackIndo.synopsis;
-          }
-          if (genres.length === 0 && Array.isArray(fallbackIndo.genres) && fallbackIndo.genres.length > 0) {
-            genres.push(...fallbackIndo.genres);
-          }
-        }
-      } catch {}
-    }
 
     // Episodes
     const episodes = [];
@@ -1070,7 +1065,7 @@ const SamehadakuAnime = {
       provider: "samehadaku",
       title: titleMatch ? cleanAnimeTitle(decodeHtmlEntities(titleMatch[1])) : parseSlug(slug),
       synopsis: synopsisText,
-      coverImage: sanitizeCover(imgMatch?.[1]),
+      coverImage: resolvedCover,
       status: /ongoing/i.test(html) ? "Ongoing" : "Completed",
       type: "TV",
       rating: ratingMatch ? parseFloat(ratingMatch[1] || ratingMatch[2]) : undefined,
@@ -1725,7 +1720,7 @@ const OtakudesuAnime = {
       }
     }
 
-    return streams;
+    return streams.filter((s) => s && s.url && !/desustream\.com\/maintenance/i.test(s.url));
   },
 
   async getFeed() {
