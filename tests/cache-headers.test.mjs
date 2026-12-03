@@ -266,24 +266,24 @@ test("canonicalAnimeKey & mergeAnimeItems merge cross-provider duplicates withou
 
   const merged = mergeAnimeItems(
     [
-      { provider: "sokuja", sourceId: "bleach-sennen-kessen-hen-kashin-tan-part-4", title: "Bleach: Sennen Kessen-hen - Kashin-tan Part 4", coverImage: "https://sokuja.uk/c4.jpg" },
+      { provider: "oploverz", sourceId: "bleach-sennen-kessen-hen-kashin-tan", title: "Bleach: Sennen Kessen-hen - Kashin-tan Part 4", coverImage: "https://oploverz.ch/c4.jpg" },
       { provider: "otakudesu", sourceId: "bleach-kashin-tan-sub-indo", title: "Bleach: Sennen Kessen-hen – Kashin-tan", coverImage: "https://otakudesu.blog/c4.jpg", rating: 8.66 },
-      { provider: "animesail", sourceId: "bleach", title: "Bleach", coverImage: "https://images.anisail.com/bleach.jpg" },
-      { provider: "animesail", sourceId: "bleach-movie-1", title: "Bleach Movie 1: Memories of Nobody", type: "Movie", coverImage: "https://images.anisail.com/m1.jpg" },
-      { provider: "animasu", sourceId: "bleach-kashin-tan", title: "Bleach: Thousand-Year Blood War - The Calamity", coverImage: "https://animasu.love/c4.jpg" },
+      { provider: "ylnime", sourceId: "bleach", title: "Bleach", coverImage: "https://ylnime.com/bleach.jpg" },
+      { provider: "ylnime", sourceId: "bleach-movie-1", title: "Bleach Movie 1: Memories of Nobody", type: "Movie", coverImage: "https://ylnime.com/m1.jpg" },
+      { provider: "ylnime", sourceId: "bleach-kashin-tan-sub-indo", title: "Bleach: Thousand-Year Blood War - The Calamity", coverImage: "https://ylnime.com/c4.jpg" },
     ],
     "bleach"
   );
 
   assert.strictEqual(merged.length, 3, "Must keep Classic Bleach, TYBW Cour 4, and Movie 1 distinct");
   assert.strictEqual(merged[0].title, "Bleach");
-  assert.strictEqual(merged[0].provider, "animesail");
+  assert.strictEqual(merged[0].provider, "ylnime");
 
   const cour4 = merged.find((x) => x.sourceId === "bleach-kashin-tan-sub-indo");
   assert.ok(cour4, "Otakudesu must win primary priority for TYBW Cour 4");
   assert.deepStrictEqual(
     cour4.availableProviders.map((p) => p.provider),
-    ["otakudesu", "animasu", "sokuja"]
+    ["otakudesu", "ylnime", "oploverz"]
   );
 });
 
@@ -311,7 +311,7 @@ test("new anime provider routes map to expected cache headers and health endpoin
 
   const healthRes = await handler(new Request("https://api.example.com/health"));
   const health = await healthRes.json();
-  for (const prov of ["otakudesu", "samehadaku", "animesail", "animasu", "sokuja", "oploverz"]) {
+  for (const prov of ["otakudesu", "samehadaku", "ylnime", "oploverz", "anoboy", "animesail", "animasu", "sokuja"]) {
     assert.ok(health.anime_providers.includes(prov), `health must include ${prov}`);
   }
 });
