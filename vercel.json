@@ -1,6 +1,10 @@
 {
   "rewrites": [
     {
+      "source": "/api/anime/(animesail|animasu|sokuja)/(.*)",
+      "destination": "/api/anime-node.js"
+    },
+    {
       "source": "/(.*)",
       "destination": "/api/index.js"
     }
