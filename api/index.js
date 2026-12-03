@@ -1,10 +1,8 @@
 // ============================================================================
-// DeiManga - Indonesian Manga REST API (Vercel Edge - Singapore)
-// Providers: KomikIndo, BacaKomik, Komiku
-// Features: Search, Detail, Chapters, Reader, Latest, Manhwa, Manhua, Genres
+// DeiManga - Indonesian Anime REST API (Vercel Edge - Singapore)
+// Providers: Otakudesu, Samehadaku, YLnime, Oploverz, Anoboy, Kuramanime, Nimegami, AnimeIndo
+// Features: Multi-Provider Search, Feed, Catalog, Schedule, Detail, Episode Streams
 // ============================================================================
-
-
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -13,10 +11,156 @@ export const config = {
   regions: ["sin1"],
 };
 
-const memoryCache = new Map();
+export const memoryCache = new Map();
 export const inFlightHtml = new Map();
 export const htmlCache = new Map();
 export const requestContext = new AsyncLocalStorage();
+
+const MEMORY_CACHE_MAX_ENTRIES = 500;
+const HTML_CACHE_MAX_ENTRIES = 35;
+const HTML_CACHE_MAX_BYTES = 10 * 1024 * 1024; // ~10 MB
+
+export class InvalidInputError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "InvalidInputError";
+    this.status = 400;
+  }
+}
+
+export function safeDecodeBase64(b64) {
+  if (!b64 || typeof b64 !== "string") return "";
+  try {
+    const normalized = b64.trim().replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
+export function assertAllowedHost(rawUrl, allowedHosts) {
+  if (!rawUrl || typeof rawUrl !== "string") {
+    throw new InvalidInputError("Invalid URL");
+  }
+  const trimmed = rawUrl.trim();
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new InvalidInputError("Invalid URL");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new InvalidInputError("Invalid URL");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new InvalidInputError("Unsupported URL scheme");
+  }
+  if (parsed.username || parsed.password) {
+    throw new InvalidInputError("URL userinfo is not allowed");
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (
+    !hostname ||
+    hostname === "localhost" ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal") ||
+    hostname.startsWith("[") ||
+    hostname.includes(":") ||
+    /^\d+(?:\.\d+)*$/.test(hostname) ||
+    /^0x[0-9a-f]+$/i.test(hostname)
+  ) {
+    throw new InvalidInputError("Host is not allowed");
+  }
+  const allowedList = Array.isArray(allowedHosts) ? allowedHosts : [];
+  const isAllowed = allowedList.some((allowed) => {
+    const cleanAllowed = String(allowed || "").toLowerCase().replace(/^\.+|\.+$/g, "");
+    if (!cleanAllowed) return false;
+    return hostname === cleanAllowed || hostname.endsWith(`.${cleanAllowed}`);
+  });
+  if (!isAllowed) {
+    throw new InvalidInputError("URL host is not allowed for this provider");
+  }
+  return parsed.toString();
+}
+
+function assertValidSlug(rawSlug, { allowSlash = false, allowQuery = false } = {}) {
+  if (!rawSlug || typeof rawSlug !== "string") {
+    throw new InvalidInputError("Invalid slug");
+  }
+  const trimmed = rawSlug.trim();
+  if (!trimmed || trimmed.length > 512) {
+    throw new InvalidInputError("Invalid slug");
+  }
+  if (/[\x00-\x1f\x7f\\]/.test(trimmed)) {
+    throw new InvalidInputError("Invalid slug");
+  }
+  if (trimmed.includes("..") || /%2e%2e/i.test(trimmed)) {
+    throw new InvalidInputError("Path traversal is not allowed");
+  }
+  if (trimmed.startsWith("//")) {
+    throw new InvalidInputError("Protocol-relative URLs are not allowed");
+  }
+  if (!allowQuery && (trimmed.includes("?") || trimmed.includes("#"))) {
+    throw new InvalidInputError("Invalid slug characters");
+  }
+  if (!allowSlash && trimmed.includes("/")) {
+    throw new InvalidInputError("Invalid slug characters");
+  }
+  return trimmed;
+}
+
+function encodeSlugPath(slug) {
+  return String(slug)
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+function assertValidQueryParam(rawValue, label = "parameter") {
+  if (rawValue === undefined || rawValue === null || rawValue === "") return undefined;
+  const trimmed = String(rawValue).trim();
+  if (!trimmed) return undefined;
+  if (
+    trimmed.length > 128 ||
+    /[\x00-\x1f\x7f/\\]/.test(trimmed) ||
+    trimmed.includes("..") ||
+    /%2e%2e/i.test(trimmed)
+  ) {
+    throw new InvalidInputError(`Invalid ${label}`);
+  }
+  return trimmed;
+}
+
+function stripNonHttpProviderPrefix(raw, providerName = "") {
+  let out = String(raw || "").trim();
+  if (providerName && out.toLowerCase().startsWith(`${providerName.toLowerCase()}:`)) {
+    out = out.slice(providerName.length + 1);
+  }
+  if (!/^https?:\/\//i.test(out)) {
+    out = out.replace(/^(?!https?:\/\/)[a-z0-9_-]+:/i, "");
+  }
+  return out.trim();
+}
+
+export function isCloudflareChallenge(html) {
+  if (!html || typeof html !== "string") return false;
+  const head = html.length > 16384 ? html.slice(0, 16384) : html;
+  return (
+    /cf-browser-verification/i.test(head) ||
+    /<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(head) ||
+    /Attention Required!\s*\|\s*Cloudflare/i.test(head) ||
+    /checking your browser/i.test(head) ||
+    /cdn-cgi\/challenge-platform/i.test(head) ||
+    /_cf_chl_opt/i.test(head)
+  );
+}
 
 function getCached(key) {
   const entry = memoryCache.get(key);
@@ -25,13 +169,19 @@ function getCached(key) {
     memoryCache.delete(key);
     return null;
   }
+  memoryCache.delete(key);
+  memoryCache.set(key, entry);
   return entry.data;
 }
 
 function setCached(key, data, ttlSeconds) {
-  if (memoryCache.size > 1000) {
+  if (memoryCache.has(key)) {
+    memoryCache.delete(key);
+  }
+  while (memoryCache.size >= MEMORY_CACHE_MAX_ENTRIES) {
     const firstKey = memoryCache.keys().next().value;
-    if (firstKey) memoryCache.delete(firstKey);
+    if (!firstKey) break;
+    memoryCache.delete(firstKey);
   }
   memoryCache.set(key, { data, expiresAt: Date.now() + ttlSeconds * 1000 });
 }
@@ -53,56 +203,97 @@ const BROWSER_HEADERS = {
   "Priority": "u=0, i",
 };
 
-export async function fetchHtml(url, customHeaders, timeoutMs = 8000) {
-  const cached = htmlCache.get(url);
-  if (cached) {
-    if (Date.now() < cached.expiry) {
-      return cached.html;
-    }
-    htmlCache.delete(url);
+function buildHtmlCacheKey(url, customHeaders) {
+  if (!customHeaders || typeof customHeaders !== "object") {
+    return `${url}|`;
   }
+  const headersKey = Object.keys(customHeaders)
+    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+    .map((k) => `${k.toLowerCase()}:${String(customHeaders[k])}`)
+    .join(";");
+  return `${url}|${headersKey}`;
+}
 
-  if (inFlightHtml.has(url)) {
-    return await inFlightHtml.get(url);
+function getHtmlCacheTotalBytes() {
+  let total = 0;
+  for (const entry of htmlCache.values()) {
+    total += entry?.bytes || (typeof entry?.html === "string" ? entry.html.length * 2 : 0);
+  }
+  return total;
+}
+
+export async function fetchHtml(url, customHeaders, timeoutMs = 8000) {
+  const store = requestContext.getStore() || {};
+  const isRefresh = Boolean(store.isRefresh);
+  const cacheKey = buildHtmlCacheKey(url, customHeaders);
+
+  if (!isRefresh) {
+    const cached = htmlCache.get(cacheKey);
+    if (cached) {
+      if (Date.now() < cached.expiry) {
+        // True LRU promotion on cache hit
+        htmlCache.delete(cacheKey);
+        htmlCache.set(cacheKey, cached);
+        return cached.html;
+      }
+      htmlCache.delete(cacheKey);
+    }
+
+    if (inFlightHtml.has(cacheKey)) {
+      return await inFlightHtml.get(cacheKey);
+    }
   }
 
   const fetchPromise = (async () => {
     try {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal =
+        store.signal && typeof AbortSignal.any === "function"
+          ? AbortSignal.any([timeoutSignal, store.signal])
+          : timeoutSignal;
+
       const res = await fetch(url, {
         method: "GET",
         headers: customHeaders || BROWSER_HEADERS,
         redirect: "follow",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
       if (!res.ok) {
         throw new Error(`Upstream HTTP Error ${res.status}: ${res.statusText}`);
       }
       const html = await res.text();
-      if (htmlCache.size > 200) {
-        const firstKey = htmlCache.keys().next().value;
-        if (firstKey) htmlCache.delete(firstKey);
+      if (isCloudflareChallenge(html)) {
+        throw new Error("Upstream Cloudflare/bot challenge detected");
       }
-      htmlCache.set(url, { html, expiry: Date.now() + 60000 });
+
+      const entryBytes = html.length * 2;
+      if (entryBytes <= HTML_CACHE_MAX_BYTES) {
+        htmlCache.delete(cacheKey);
+        let currentBytes = getHtmlCacheTotalBytes();
+        while (
+          htmlCache.size >= HTML_CACHE_MAX_ENTRIES ||
+          (htmlCache.size > 0 && currentBytes + entryBytes > HTML_CACHE_MAX_BYTES)
+        ) {
+          const oldestKey = htmlCache.keys().next().value;
+          if (!oldestKey) break;
+          const oldestEntry = htmlCache.get(oldestKey);
+          htmlCache.delete(oldestKey);
+          currentBytes -= oldestEntry?.bytes || (typeof oldestEntry?.html === "string" ? oldestEntry.html.length * 2 : 0);
+        }
+        htmlCache.set(cacheKey, { html, bytes: entryBytes, expiry: Date.now() + 60000 });
+      }
       return html;
     } finally {
-      inFlightHtml.delete(url);
+      if (!isRefresh && inFlightHtml.get(cacheKey) === fetchPromise) {
+        inFlightHtml.delete(cacheKey);
+      }
     }
   })();
 
-  inFlightHtml.set(url, fetchPromise);
+  if (!isRefresh) {
+    inFlightHtml.set(cacheKey, fetchPromise);
+  }
   return await fetchPromise;
-}
-
-function cleanTitle(raw) {
-  if (!raw) return "";
-  return raw
-    .replace(/<[^>]+>/g, "")
-    .replace(/^(?:Komik|Manga|Manhwa|Manhua)\s+/i, "")
-    .replace(/\s+bahasa\s+indonesia.*$/i, "")
-    .replace(/\s+indo.*$/i, "")
-    .replace(/\s+baca\s+manga.*$/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 function parseSlug(urlOrSlug) {
@@ -110,19 +301,6 @@ function parseSlug(urlOrSlug) {
   const clean = urlOrSlug.replace(/\/$/, "");
   const parts = clean.split("/");
   return parts[parts.length - 1] || clean;
-}
-
-function parseNumber(text, slug) {
-  const match =
-    /Chapter\s*([\d.]+)/i.exec(text) ||
-    /Ch\.\s*([\d.]+)/i.exec(text) ||
-    /(\d+(?:\.\d+)?)/.exec(text);
-  if (match) return parseFloat(match[1]);
-  if (slug) {
-    const slugMatch = /(?:chapter|ch)-?(\d+(?:\.\d+)?)/i.exec(slug);
-    if (slugMatch) return parseFloat(slugMatch[1]);
-  }
-  return 0;
 }
 
 function sanitizeCover(url) {
@@ -152,85 +330,13 @@ function decodeHtmlEntities(text) {
     });
 }
 
-const ID_MONTHS = {
-  januari: 0, jan: 0,
-  februari: 1, feb: 1,
-  maret: 2, mar: 2,
-  april: 3, apr: 3,
-  mei: 4, may: 4,
-  juni: 5, jun: 5,
-  juli: 6, jul: 6,
-  agustus: 7, ags: 7, agu: 7, aug: 7,
-  september: 8, sep: 8,
-  oktober: 9, okt: 9, oct: 9,
-  november: 10, nov: 10,
-  desember: 11, des: 11, dec: 11,
-};
-
-function parseDateToIso(rawDate) {
-  if (!rawDate) return undefined;
-  const clean = String(rawDate)
-    .replace(/<[^>]+>/g, "")
-    .replace(/^(?:dirilis|updated|rilis|release|published|date)\s*[:\-]?\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!clean) return undefined;
-
-  if (/^\d{4}-\d{2}-\d{2}/.test(clean)) {
-    const d = new Date(clean);
-    if (!isNaN(d.getTime())) return d.toISOString();
-  }
-
-  const lower = clean.toLowerCase();
-  const relMatch = /(\d+)\s*(detik|menit|jam|hari|minggu|bulan|tahun|sec|min|hour|day|week|month|year)s?(?:\s+yang)?(?:\s+lalu|\s+ago)?/i.exec(lower);
-  if (relMatch) {
-    const amount = parseInt(relMatch[1], 10);
-    if (Number.isFinite(amount)) {
-      const now = new Date();
-      const unit = relMatch[2].toLowerCase();
-      if (unit.startsWith("minggu") || unit.startsWith("week")) now.setDate(now.getDate() - amount * 7);
-      else if (unit.startsWith("detik") || unit.startsWith("sec")) now.setSeconds(now.getSeconds() - amount);
-      else if (unit.startsWith("menit") || unit.startsWith("min")) now.setMinutes(now.getMinutes() - amount);
-      else if (unit.startsWith("jam") || unit.startsWith("hour")) now.setHours(now.getHours() - amount);
-      else if (unit.startsWith("hari") || unit.startsWith("day")) now.setDate(now.getDate() - amount);
-      else if (unit.startsWith("bulan") || unit.startsWith("month")) now.setMonth(now.getMonth() - amount);
-      else if (unit.startsWith("tahun") || unit.startsWith("year")) now.setFullYear(now.getFullYear() - amount);
-      return now.toISOString();
-    }
-  }
-
-  const slashMatch = /^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$/.exec(clean);
-  if (slashMatch) {
-    const day = parseInt(slashMatch[1], 10);
-    const month = parseInt(slashMatch[2], 10);
-    const year = parseInt(slashMatch[3], 10);
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      const d = new Date(Date.UTC(year, month - 1, day));
-      if (!isNaN(d.getTime())) return d.toISOString();
-    }
-  }
-
-  const dayMonthYearMatch = /^(\d{1,2})[\s\-]+([a-zA-Z]+)[\s\-]+(\d{4})$/.exec(clean);
-  if (dayMonthYearMatch) {
-    const day = parseInt(dayMonthYearMatch[1], 10);
-    const mStr = dayMonthYearMatch[2].toLowerCase();
-    const year = parseInt(dayMonthYearMatch[3], 10);
-    const month = ID_MONTHS[mStr];
-    if (month !== undefined && day >= 1 && day <= 31) {
-      const d = new Date(Date.UTC(year, month, day));
-      if (!isNaN(d.getTime())) return d.toISOString();
-    }
-  }
-
-  return undefined;
-}
-
 export function cacheHeadersFor(pathname = "", isRefresh = false) {
   if (
     isRefresh === true ||
     isRefresh === "1" ||
     isRefresh === 1 ||
-    (typeof pathname === "string" && /[?&]refresh=1\b/i.test(pathname))
+    isRefresh === "true" ||
+    (typeof pathname === "string" && /[?&]refresh=(?:1|true)\b/i.test(pathname))
   ) {
     return "no-store";
   }
@@ -238,14 +344,8 @@ export function cacheHeadersFor(pathname = "", isRefresh = false) {
   const cleanPath = typeof pathname === "string" ? pathname.split("?")[0] : "";
   if (!cleanPath) return null;
 
-  // Chapter Pages -> public, s-maxage=86400, stale-while-revalidate=604800
-  // Note: /chapter/:slug (single chapter reader pages) vs /chapters/:slug (chapter list)
-  if (/(?:\/chapter|\/pages?)(?:\/|$)/i.test(cleanPath) && !/\/chapters(?:\/|$)/i.test(cleanPath)) {
-    return "public, s-maxage=86400, stale-while-revalidate=604800";
-  }
-
-  // Detail / Manga / Chapters / Schedule -> public, s-maxage=1800, stale-while-revalidate=86400
-  if (/(?:\/detail|\/manga|\/chapters|\/schedule)(?:\/|$)/i.test(cleanPath)) {
+  // Detail / Schedule -> public, s-maxage=1800, stale-while-revalidate=86400
+  if (/(?:\/detail|\/schedule)(?:\/|$)/i.test(cleanPath)) {
     return "public, s-maxage=1800, stale-while-revalidate=86400";
   }
 
@@ -254,26 +354,49 @@ export function cacheHeadersFor(pathname = "", isRefresh = false) {
     return "public, s-maxage=900, stale-while-revalidate=3600";
   }
 
-  // Search / Catalog / Genres -> public, s-maxage=600, stale-while-revalidate=3600
-  if (/(?:\/search|\/catalog|\/genres?)(?:\/|$)/i.test(cleanPath)) {
+  // Search / Catalog -> public, s-maxage=600, stale-while-revalidate=3600
+  if (/(?:\/search|\/catalog)(?:\/|$)/i.test(cleanPath)) {
     return "public, s-maxage=600, stale-while-revalidate=3600";
   }
 
-  // Feed / Latest / Manhwa / Manhua / Popular / Trending -> public, s-maxage=300, stale-while-revalidate=1800
-  if (/(?:\/feed|\/latest|\/manhwa|\/manhua|\/popular|\/trending)(?:\/|$)/i.test(cleanPath)) {
+  // Feed / Latest -> public, s-maxage=300, stale-while-revalidate=1800
+  if (/(?:\/feed|\/latest)(?:\/|$)/i.test(cleanPath)) {
     return "public, s-maxage=300, stale-while-revalidate=1800";
   }
 
   return null;
 }
 
+function isEmptyScrapedPayload(data) {
+  if (!data || typeof data !== "object") return false;
+  if (Array.isArray(data.items) && data.items.length === 0) return true;
+  if (Array.isArray(data.streams) && data.streams.length === 0) return true;
+  if (Array.isArray(data.episodes) && data.episodes.length === 0) return true;
+  if (data.data && typeof data.data === "object" && Array.isArray(data.data.episodes) && data.data.episodes.length === 0) {
+    return true;
+  }
+  if (typeof data.total === "number" && data.total === 0) return true;
+  if (
+    Array.isArray(data.latestEpisodes) &&
+    data.latestEpisodes.length === 0 &&
+    (!Array.isArray(data.featured) || data.featured.length === 0) &&
+    (!Array.isArray(data.ongoing) || data.ongoing.length === 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function jsonResponse(data, status = 200, extraHeaders = {}, pathname = "", isRefresh = false) {
   const store = requestContext.getStore() || {};
   const effectivePath = pathname || store.pathname || "";
   const effectiveRefresh =
-    isRefresh ||
+    isRefresh === true ||
+    isRefresh === "1" ||
+    isRefresh === 1 ||
+    isRefresh === "true" ||
     Boolean(store.isRefresh) ||
-    (typeof effectivePath === "string" && /[?&]refresh=1\b/i.test(effectivePath));
+    (typeof effectivePath === "string" && /[?&]refresh=(?:1|true)\b/i.test(effectivePath));
 
   const headers = {
     "Content-Type": "application/json; charset=UTF-8",
@@ -282,506 +405,32 @@ export function jsonResponse(data, status = 200, extraHeaders = {}, pathname = "
   };
 
   if (status === 200) {
-    const ch = cacheHeadersFor(effectivePath, effectiveRefresh);
-    if (ch) {
-      headers["Cache-Control"] = ch;
+    if (isEmptyScrapedPayload(data)) {
+      headers["Cache-Control"] = "no-store";
+    } else {
+      const ch = cacheHeadersFor(effectivePath, effectiveRefresh);
+      if (ch) {
+        headers["Cache-Control"] = ch;
+      }
     }
+  } else {
+    headers["Cache-Control"] = "no-store";
   }
 
   Object.assign(headers, extraHeaders);
 
-  if (effectiveRefresh && status === 200) {
+  if (status === 200 && (effectiveRefresh || isEmptyScrapedPayload(data))) {
     headers["Cache-Control"] = "no-store";
   }
 
-  return new Response(JSON.stringify(data, null, 2), {
+  return new Response(JSON.stringify(data), {
     status,
     headers,
   });
 }
 
 // ----------------------------------------------------------------------------
-// KOMIKINDO PROVIDER
-// ----------------------------------------------------------------------------
-const KomikIndo = {
-  baseUrl: "https://komikindo.ch",
-
-  parseListItems(html) {
-    const items = [];
-    const itemRegex =
-      /<div class=["'](?:animepost|list-update_item)["'][^>]*>([\s\S]*?)(?=<div class=["'](?:animepost|list-update_item)["']|<footer|$)/gi;
-    let match;
-    while ((match = itemRegex.exec(html)) !== null) {
-      const block = match[1];
-      const hrefMatch = /href=["']([^"']+)["']/i.exec(block);
-      const titleMatch =
-        /title=["']([^"']+)["']/i.exec(block) ||
-        /<h3[^>]*>[\s\S]*?rel=["']bookmark["'][^>]*>([^<]+)/i.exec(block) ||
-        /<h4[^>]*>([^<]+)<\/h4>/i.exec(block);
-      const imgMatch = /<img[^>]+(?:data-src|src)=["']([^"']+)["']/i.exec(block);
-      const typeMatch = /class=["']typeflag\s*([^"']+)["']/i.exec(block);
-      const chMatch = /Ch\.\s*([\d.]+)/i.exec(block);
-
-      if (hrefMatch && titleMatch) {
-        items.push({
-          id: parseSlug(hrefMatch[1]),
-          title: cleanTitle(titleMatch[1]),
-          coverArtUrl: sanitizeCover(imgMatch?.[1]),
-          type: typeMatch ? typeMatch[1].toLowerCase() : "manga",
-          latestChapter: chMatch ? `Chapter ${chMatch[1]}` : undefined,
-        });
-      }
-    }
-    return items;
-  },
-
-  async search(query) {
-    const url = `${this.baseUrl}/?s=${encodeURIComponent(query)}`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getLatest(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/komik-terbaru/` : `${this.baseUrl}/komik-terbaru/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getManhwa(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/manhwa/` : `${this.baseUrl}/manhwa/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getManhua(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/manhua/` : `${this.baseUrl}/manhua/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getByGenre(genre, page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/genres/${genre}/` : `${this.baseUrl}/genres/${genre}/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getDetail(slug) {
-    const url = `${this.baseUrl}/komik/${slug}/`;
-    const html = await fetchHtml(url);
-    const titleMatch =
-      /<h1 class="entry-title"[^>]*>([^<]+)<\/h1>/i.exec(html) ||
-      /<h1[^>]*>([^<]+)<\/h1>/i.exec(html);
-    const imgMatch =
-      /<div class="thumb"[^>]*>\s*<img[^>]+src=["']([^"']+)["']/i.exec(html) ||
-      /<img[^>]+src=["']([^"']+)["']/i.exec(html);
-    const descMatch =
-      /<div class="entry-content entry-content-single"[^>]*>([\s\S]*?)<\/div>/i.exec(html);
-
-    const genres = [];
-    const genreRegex = /<a[^>]+rel=["']tag["'][^>]*>([^<]+)<\/a>/gi;
-    let gMatch;
-    while ((gMatch = genreRegex.exec(html)) !== null) {
-      genres.push(gMatch[1].trim());
-    }
-
-    return {
-      id: slug,
-      title: cleanTitle(titleMatch?.[1]) || slug,
-      description: descMatch ? descMatch[1].replace(/<[^>]+>/g, "").trim() : "",
-      coverArtUrl: sanitizeCover(imgMatch?.[1]),
-      status: /Status:\s*(?:Completed|Tamat)/i.test(html) ? "completed" : "ongoing",
-      genres,
-    };
-  },
-
-  async getChapters(slug) {
-    const url = `${this.baseUrl}/komik/${slug}/`;
-    const html = await fetchHtml(url);
-    const chapters = [];
-    const liRegex = /<li>\s*<span class="lchx">[\s\S]*?<\/li>/gi;
-    let match;
-
-    while ((match = liRegex.exec(html)) !== null) {
-      const liHtml = match[0];
-      const aMatch =
-        /<span class="lchx">\s*<a href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i.exec(liHtml);
-      if (!aMatch) continue;
-
-      const chSlug = parseSlug(aMatch[1]);
-      const rawText = aMatch[2].replace(/<[^>]+>/g, "").trim();
-      const num = parseNumber(rawText, chSlug);
-
-      const dateMatch = /class=["'](?:dt|date)["'][^>]*>([\s\S]*?)<\/span>/i.exec(liHtml);
-      const publishedAt = parseDateToIso(dateMatch?.[1]);
-
-      chapters.push({
-        id: chSlug,
-        number: num,
-        title: rawText || `Chapter ${num}`,
-        ...(publishedAt ? { publishedAt } : {}),
-      });
-    }
-
-    chapters.sort((a, b) => b.number - a.number);
-    return chapters;
-  },
-
-  async getChapterPages(chapterSlug) {
-    const url = `${this.baseUrl}/${chapterSlug}/`;
-    const html = await fetchHtml(url);
-    const containerMatch =
-      /<div[^>]*id=["']chimg-auh["'][^>]*>([\s\S]*?)<\/div>/i.exec(html) ||
-      /<div[^>]*id=["']Baca_Komik["'][^>]*>([\s\S]*?)<\/div>/i.exec(html) ||
-      /<div[^>]*id=["']readerarea["'][^>]*>([\s\S]*?)<\/div>/i.exec(html);
-
-    const targetHtml = containerMatch ? containerMatch[1] : html;
-    const imgRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
-    const pages = [];
-    let match, pageNum = 1;
-
-    while ((match = imgRegex.exec(targetHtml)) !== null) {
-      const src = match[1]?.trim();
-      if (!src || src.includes("logo") || src.endsWith(".gif")) continue;
-      pages.push({
-        pageNumber: pageNum++,
-        imageUrl: sanitizeCover(src),
-      });
-    }
-
-    return pages;
-  },
-};
-
-// ----------------------------------------------------------------------------
-// BACAKOMIK PROVIDER
-// ----------------------------------------------------------------------------
-const BacaKomik = {
-  baseUrl: "https://bacakomik.my",
-
-  parseListItems(html) {
-    const items = [];
-    const articleRegex =
-      /<div class="animposx"[^>]*>([\s\S]*?)(?:<\/div>\s*<\/div>|<\/div>)/gi;
-    let match;
-
-    while ((match = articleRegex.exec(html)) !== null) {
-      const block = match[1];
-      const hrefMatch = /href=["']([^"']+)["']/i.exec(block);
-      const titleMatch =
-        /title=["']([^"']+)["']/i.exec(block) || /<h3[^>]*>([^<]+)<\/h3>/i.exec(block);
-      const imgMatch = /src=["']([^"']+)["']/i.exec(block);
-      const typeMatch = /class=["']typeflag\s*([^"']+)["']/i.exec(block);
-      const chMatch = /Ch\.\s*([\d.]+)/i.exec(block);
-
-      if (hrefMatch && titleMatch) {
-        items.push({
-          id: parseSlug(hrefMatch[1]),
-          title: cleanTitle(titleMatch[1]),
-          coverArtUrl: sanitizeCover(imgMatch?.[1]),
-          type: typeMatch ? typeMatch[1].toLowerCase() : "manga",
-          latestChapter: chMatch ? `Chapter ${chMatch[1]}` : undefined,
-        });
-      }
-    }
-    return items;
-  },
-
-  async search(query) {
-    const url = `${this.baseUrl}/?s=${encodeURIComponent(query)}`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getLatest(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/komik-terbaru/` : `${this.baseUrl}/komik-terbaru/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getManhwa(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/manhwa/` : `${this.baseUrl}/manhwa/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getManhua(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/manhua/` : `${this.baseUrl}/manhua/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getByGenre(genre, page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/genres/${genre}/` : `${this.baseUrl}/genres/${genre}/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getDetail(slug) {
-    const url = `${this.baseUrl}/komik/${slug}/`;
-    const html = await fetchHtml(url);
-    const titleMatch =
-      /<h1[^>]*class=["']entry-title["'][^>]*>([^<]+)<\/h1>/i.exec(html) ||
-      /<h1[^>]*>([^<]+)<\/h1>/i.exec(html);
-    const descMatch = /<div class="entry-content"[^>]*>([\s\S]*?)<\/div>/i.exec(html);
-    const imgMatch = /<div class="thumb"[^>]*>\s*<img[^>]+src=["']([^"']+)["']/i.exec(html);
-
-    return {
-      id: slug,
-      title: cleanTitle(titleMatch?.[1]) || slug,
-      description: descMatch ? descMatch[1].replace(/<[^>]+>/g, "").trim() : "",
-      coverArtUrl: sanitizeCover(imgMatch?.[1]),
-      status: /Status:\s*(?:Completed|Tamat)/i.test(html) ? "completed" : "ongoing",
-    };
-  },
-
-  async getChapters(slug) {
-    const url = `${this.baseUrl}/komik/${slug}/`;
-    const html = await fetchHtml(url);
-    const chapters = [];
-    const chRegex = /<li[^>]*>\s*(?:<span[^>]*>\s*)?<a href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>([\s\S]{0,300}?)(?:<\/li>|<li|$)/gi;
-    let match;
-
-    while ((match = chRegex.exec(html)) !== null) {
-      const aUrl = match[1];
-      const chSlug = parseSlug(aUrl);
-      const rawText = match[2].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
-      const num = parseNumber(rawText, chSlug);
-      if (!num && !/chapter\s*0/i.test(rawText) && !/ch\.\s*0/i.test(rawText)) continue;
-
-      const rest = match[3] || "";
-      const dateMatch = /class=["']dt["'][^>]*>([\s\S]{0,120}?)<\/span>/i.exec(rest);
-      const publishedAt = parseDateToIso(dateMatch?.[1]);
-
-      const cleanedTitle = rawText.replace(/^Chapter\s+(?:Baru|Awal)\s+/i, "").trim() || `Chapter ${num}`;
-
-      chapters.push({
-        id: chSlug,
-        number: num,
-        title: cleanedTitle,
-        ...(publishedAt ? { publishedAt } : {}),
-      });
-    }
-
-    chapters.sort((a, b) => b.number - a.number);
-    return chapters;
-  },
-
-  async getChapterPages(chapterSlug) {
-    const cleanSlug = chapterSlug.replace(/^\/?chapter\//, "").replace(/\/$/, "");
-    const url = `${this.baseUrl}/${cleanSlug}/`;
-    const html = await fetchHtml(url);
-
-    let targetHtml = "";
-    const startIdx = html.search(/id=["'](?:anjay_ini_id_kh|chimg-auh|readerarea|chcontent)["']|class=["'][^"']*(?:oi_ada_class_skrng|reading-content|ts_reader)["']/i);
-    if (startIdx !== -1) {
-      const endIdx = html.indexOf('<div class="nextprev"', startIdx) !== -1
-        ? html.indexOf('<div class="nextprev"', startIdx)
-        : html.indexOf('class="chapter-nav"', startIdx) !== -1
-        ? html.indexOf('class="chapter-nav"', startIdx)
-        : html.indexOf('id="comments"', startIdx) !== -1
-        ? html.indexOf('id="comments"', startIdx)
-        : startIdx + 80000;
-      targetHtml = html.slice(startIdx, endIdx);
-    } else {
-      const containerMatch =
-        /<div[^>]*id=["'](?:anjay_ini_id_kh|chimg-auh|readerarea|chcontent)["'][^>]*>([\s\S]*?)<\/div>/i.exec(html);
-      targetHtml = containerMatch ? containerMatch[1] : html;
-    }
-
-    const imgRegex = /<img[^>]*>/gi;
-    const attrRegex = /(?:data-lazy-src|this\.src|\bsrc)=["']([^"']+)["']/gi;
-    const pages = [];
-    const seenUrls = new Set();
-    let match, pageNum = 1;
-
-    while ((match = imgRegex.exec(targetHtml)) !== null) {
-      const tag = match[0];
-      let attrMatch;
-      attrRegex.lastIndex = 0;
-      const candidates = [];
-      while ((attrMatch = attrRegex.exec(tag)) !== null) {
-        candidates.push(attrMatch[1]);
-      }
-      const src = candidates.find(
-        (s) =>
-          s &&
-          !s.startsWith("data:") &&
-          !/resize=/i.test(s) &&
-          !s.includes("Ikon-HD-Bacakomik") &&
-          !s.includes("logo") &&
-          !s.includes("banner") &&
-          !s.includes("avatar") &&
-          !s.includes("saweria") &&
-          !s.includes("trakteer") &&
-          !s.includes("sociabuzz") &&
-          (s.includes(".jpg") || s.includes(".jpeg") || s.includes(".webp") || s.includes(".png") || s.includes("/uploads/") || s.includes("/wp-content/"))
-      );
-      if (src && !seenUrls.has(src)) {
-        seenUrls.add(src);
-        pages.push({
-          pageNumber: pageNum++,
-          imageUrl: sanitizeCover(src),
-        });
-      }
-    }
-    return pages;
-  },
-};
-
-// ----------------------------------------------------------------------------
-// KOMIKU PROVIDER
-// ----------------------------------------------------------------------------
-const Komiku = {
-  baseUrl: "https://komiku.org",
-  apiUrl: "https://api.komiku.org",
-
-  parseListItems(html) {
-    const items = [];
-    const chunks = html.split(/<div class=["']bge["'][^>]*>/i).slice(1);
-
-    for (const block of chunks) {
-      const hrefMatch = /href=["']([^"']+)["']/i.exec(block);
-      const titleMatch =
-        /<h3[^>]*>([^<]+)<\/h3>/i.exec(block) || /title=["']([^"']+)["']/i.exec(block);
-      const imgMatch = /src=["']([^"']+)["']/i.exec(block);
-      const typeMatch = /class=["']t2\s*([^"']+)["']/i.exec(block);
-      const chMatch = /Chapter\s*([\d.]+)/i.exec(block);
-
-      if (hrefMatch && titleMatch) {
-        items.push({
-          id: parseSlug(hrefMatch[1]),
-          title: cleanTitle(titleMatch[1]),
-          coverArtUrl: sanitizeCover(imgMatch?.[1]),
-          type: typeMatch ? typeMatch[1].toLowerCase() : "manga",
-          latestChapter: chMatch ? `Chapter ${chMatch[1]}` : undefined,
-        });
-      }
-    }
-    return items;
-  },
-
-  async search(query) {
-    let html = "";
-    try {
-      html = await fetchHtml(`${this.apiUrl}/?post_type=manga&s=${encodeURIComponent(query)}`);
-    } catch {
-      html = await fetchHtml(`${this.baseUrl}/?post_type=manga&s=${encodeURIComponent(query)}`);
-    }
-    return this.parseListItems(html);
-  },
-
-  async getLatest(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/komik-terbaru/` : `${this.baseUrl}/komik-terbaru/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getManhwa(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/manhwa/` : `${this.baseUrl}/manhwa/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getManhua(page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/manhua/` : `${this.baseUrl}/manhua/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getByGenre(genre, page = 1) {
-    const url = page === 1 ? `${this.baseUrl}/genre/${genre}/` : `${this.baseUrl}/genre/${genre}/page/${page}/`;
-    const html = await fetchHtml(url);
-    return this.parseListItems(html);
-  },
-
-  async getDetail(slug) {
-    const url = `${this.baseUrl}/manga/${slug}/`;
-    const html = await fetchHtml(url);
-    const h1Match = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
-    const descMatch = /<p class="desc"[^>]*>([\s\S]*?)<\/p>/i.exec(html);
-    const imgMatch = /<img[^>]+class=["'][^"']*cover[^"']*["'][^>]+src=["']([^"']+)["']/i.exec(html);
-
-    return {
-      id: slug,
-      title: cleanTitle(h1Match?.[1]) || slug,
-      description: descMatch ? descMatch[1].replace(/<[^>]+>/g, "").trim() : "",
-      coverArtUrl: sanitizeCover(imgMatch?.[1]),
-      status: /Status:\s*(?:Completed|Tamat)/i.test(html) ? "completed" : "ongoing",
-    };
-  },
-
-  async getChapters(slug) {
-    const url = `${this.baseUrl}/manga/${slug}/`;
-    const html = await fetchHtml(url);
-    const chapters = [];
-    const chapterRegex =
-      /<td class="judulseries">[\s\S]*?<a href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>[\s\S]*?<\/td>/gi;
-    let match;
-
-    while ((match = chapterRegex.exec(html)) !== null) {
-      const aMatch = match[0];
-      const hrefMatch = /href=["']([^"']+)["']/i.exec(aMatch);
-      if (!hrefMatch) continue;
-
-      const chSlug = parseSlug(hrefMatch[1]);
-      const rawText = aMatch.replace(/<[^>]+>/g, "").trim();
-      const num = parseNumber(rawText, chSlug);
-
-      const tglMatch = /<td class="tgl">([\s\S]*?)<\/td>/i.exec(match[0]);
-      const publishedAt = parseDateToIso(tglMatch?.[1]);
-
-      chapters.push({
-        id: chSlug,
-        number: num,
-        title: rawText || `Chapter ${num}`,
-        ...(publishedAt ? { publishedAt } : {}),
-      });
-    }
-
-    chapters.sort((a, b) => b.number - a.number);
-    return chapters;
-  },
-
-  async getChapterPages(chapterSlug) {
-    const url = `${this.baseUrl}/${chapterSlug}/`;
-    const html = await fetchHtml(url);
-    const imgRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
-    const pages = [];
-    let match, pageNum = 1;
-
-    while ((match = imgRegex.exec(html)) !== null) {
-      let src = match[1]?.trim();
-      if (!src || src.includes("logo") || src.includes("promosi") || src.endsWith(".gif")) continue;
-      if (src.startsWith("/")) src = `${this.baseUrl}${src}`;
-      pages.push({
-        pageNumber: pageNum++,
-        imageUrl: sanitizeCover(src),
-      });
-    }
-    return pages;
-  },
-};
-
-const GENRES_LIST = [
-  { id: "action", name: "Action" },
-  { id: "adventure", name: "Adventure" },
-  { id: "comedy", name: "Comedy" },
-  { id: "drama", name: "Drama" },
-  { id: "fantasy", name: "Fantasy" },
-  { id: "isekai", name: "Isekai" },
-  { id: "martial-arts", name: "Martial Arts" },
-  { id: "mystery", name: "Mystery" },
-  { id: "romance", name: "Romance" },
-  { id: "school-life", name: "School Life" },
-  { id: "sci-fi", name: "Sci-Fi" },
-  { id: "shounen", name: "Shounen" },
-  { id: "slice-of-life", name: "Slice of Life" },
-  { id: "supernatural", name: "Supernatural" },
-  { id: "thriller", name: "Thriller" },
-];
-
-// ----------------------------------------------------------------------------
-// ANIME PROVIDERS (Samehadaku, Otakudesu, AnimeIndo)
+// ANIME PROVIDERS
 // ----------------------------------------------------------------------------
 function cleanAnimeTitle(raw) {
   if (!raw) return "";
@@ -838,6 +487,7 @@ function isRecentlyActiveAiring(dateStr, eps) {
 // 1. Samehadaku Provider
 const SamehadakuAnime = {
   baseUrl: "https://v2.samehadaku.how",
+  allowedHosts: ["samehadaku.how"],
 
   async getLatest(page = 1) {
     if (page === 1) {
@@ -938,25 +588,17 @@ const SamehadakuAnime = {
   },
 
   async getDetail(slug) {
-    const cleanSlug = slug.replace(/-episode-\d+.*$/i, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/anime/${cleanSlug}/`;
-    let html = "";
-    try {
-      html = await fetchHtml(url);
-    } catch {
-      html = "";
+    const rawTarget = stripNonHttpProviderPrefix(slug, "samehadaku");
+    let url;
+    let cleanSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      cleanSlug = parseSlug(url).replace(/-episode-\d+.*$/i, "");
+    } else {
+      cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, "").replace(/-episode-\d+.*$/i, ""));
+      url = `${this.baseUrl}/anime/${encodeURIComponent(cleanSlug)}/`;
     }
-
-    if (!html) {
-      const fallback = await AnimeIndoAnime.getDetail(cleanSlug).catch(() => null);
-      if (fallback) {
-        return {
-          ...fallback,
-          provider: "samehadaku",
-        };
-      }
-      throw new Error(`Failed to fetch Samehadaku detail for ${slug}`);
-    }
+    const html = await fetchHtml(url);
 
     const titleMatch =
       /<h1[^>]*itemprop=['"]headline['"][^>]*>([^<]+)<\/h1>/i.exec(html) ||
@@ -1076,7 +718,10 @@ const SamehadakuAnime = {
   },
 
   async getEpisodeStreams(slugOrUrl) {
-    const url = slugOrUrl.startsWith("http") ? slugOrUrl : `${this.baseUrl}/${slugOrUrl}/`;
+    const rawTarget = stripNonHttpProviderPrefix(slugOrUrl, "samehadaku");
+    const url = /^https?:\/\//i.test(rawTarget)
+      ? assertAllowedHost(rawTarget, this.allowedHosts)
+      : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""), { allowSlash: true }))}/`;
     const html = await fetchHtml(url);
     const streams = [];
 
@@ -1202,9 +847,28 @@ const SamehadakuAnime = {
   },
 };
 
+const OTAKUDESU_MIRROR_ALLOWED_HOSTS = [
+  "desustream.net",
+  "desustream.me",
+  "desustream.com",
+  "desudrive.com",
+  "otakudesu.blog",
+  "otakudesu.cloud",
+  "otakudesu.best",
+  "pixeldrain.com",
+  "filedon.co",
+  "vidhide.com",
+  "odvidhide.com",
+  "vidhidepro.com",
+  "vidhidefast.com",
+  "callistanise.com",
+  "peytonepre.com",
+];
+
 // 2. Otakudesu Provider
 const OtakudesuAnime = {
   baseUrl: "https://otakudesu.blog",
+  allowedHosts: ["otakudesu.blog", "otakudesu.cloud", "otakudesu.best"],
 
   async getLatest(page = 1) {
     const url = page > 1 ? `${this.baseUrl}/ongoing-anime/page/${page}/` : `${this.baseUrl}/ongoing-anime/`;
@@ -1269,8 +933,16 @@ const OtakudesuAnime = {
   },
 
   async getDetail(slug) {
-    const cleanSlug = (slug || "").replace(/^[a-z0-9_-]+:/i, "").replace(/^\/+|\/+$/g, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/anime/${cleanSlug}/`;
+    const rawTarget = stripNonHttpProviderPrefix(slug, "otakudesu");
+    let url;
+    let cleanSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      cleanSlug = parseSlug(url);
+    } else {
+      cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
+      url = `${this.baseUrl}/anime/${encodeURIComponent(cleanSlug)}/`;
+    }
     const html = await fetchHtml(url);
 
     const titleMatch = /<b>Judul<\/b>:\s*([^<]+)/i.exec(html);
@@ -1344,10 +1016,11 @@ const OtakudesuAnime = {
 
     if (isContinuous || hasGap) {
       try {
-        const backfillDetail = await Promise.race([
-          YlnimeAnime.getDetail(animeIndoSlug === "one-piece" ? "1piece-sub-indo" : animeIndoSlug),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("YLnime backfill timeout")), 2500)),
-        ]);
+        const backfillDetail = await withProviderTimeout(
+          () => YlnimeAnime.getDetail(animeIndoSlug === "one-piece" ? "1piece-sub-indo" : animeIndoSlug),
+          2500,
+          null
+        );
         if (backfillDetail && Array.isArray(backfillDetail.episodes) && backfillDetail.episodes.length > 0) {
           const existingNums = new Set(episodes.map((e) => e.episodeNumber).filter((n) => typeof n === "number"));
           for (const secEp of backfillDetail.episodes) {
@@ -1400,10 +1073,11 @@ const OtakudesuAnime = {
   },
 
   async getEpisodeStreams(slugOrUrl) {
+    const rawTarget = stripNonHttpProviderPrefix(slugOrUrl, "otakudesu");
     const compMatch = String(slugOrUrl).match(/^([a-z0-9_-]+):([a-z0-9_-]+):(\d+)$/i);
-    let resolvedUrl = slugOrUrl;
+    let resolvedUrl = rawTarget;
     if (compMatch) {
-      const seriesSlug = compMatch[2];
+      const seriesSlug = assertValidSlug(compMatch[2]);
       const targetEpNum = parseInt(compMatch[3], 10);
       try {
         const detail = await this.getDetail(seriesSlug);
@@ -1414,9 +1088,15 @@ const OtakudesuAnime = {
       } catch {}
     }
 
-    const url = resolvedUrl.startsWith("http")
-      ? resolvedUrl
-      : (resolvedUrl.startsWith("episode/") ? `${this.baseUrl}/${resolvedUrl}/` : `${this.baseUrl}/episode/${resolvedUrl}/`);
+    let url;
+    if (/^https?:\/\//i.test(resolvedUrl)) {
+      url = assertAllowedHost(resolvedUrl, this.allowedHosts);
+    } else {
+      const cleanEp = assertValidSlug(resolvedUrl.replace(/^\/+|\/+$/g, ""), { allowSlash: true });
+      url = cleanEp.startsWith("episode/")
+        ? `${this.baseUrl}/${encodeSlugPath(cleanEp)}/`
+        : `${this.baseUrl}/episode/${encodeSlugPath(cleanEp)}/`;
+    }
     const html = await fetchHtml(url);
     const streams = [];
 
@@ -1450,7 +1130,8 @@ const OtakudesuAnime = {
         resolutionTasks.push(
           (async () => {
             try {
-              const odHtml = await fetchHtml(defSrc);
+              const safeOdUrl = assertAllowedHost(defSrc, OTAKUDESU_MIRROR_ALLOWED_HOSTS);
+              const odHtml = await fetchHtml(safeOdUrl);
               const vMatch =
                 odHtml.match(/(?:const|var|let)\s+videoURL\s*=\s*["']([^"']+)["']/i) ||
                 odHtml.match(/src=["'](https?:\/\/[^"']+\.mp4[^"']*)["']/i);
@@ -1503,7 +1184,7 @@ const OtakudesuAnime = {
             const dataContent = m[1];
             const label = m[2].trim();
             try {
-              const payload = JSON.parse(Buffer.from(dataContent, "base64").toString("utf-8"));
+              const payload = JSON.parse(safeDecodeBase64(dataContent));
               mirrorTasks.push((async () => {
                 try {
                   const body = new URLSearchParams({
@@ -1523,7 +1204,7 @@ const OtakudesuAnime = {
                   });
                   const j = await r.json();
                   if (j?.data) {
-                    const decoded = Buffer.from(j.data, "base64").toString("utf-8");
+                    const decoded = safeDecodeBase64(j.data);
                     const srcMatch = decoded.match(/src=["']([^"']+)["']/i);
                     if (srcMatch) {
                       return { label, q: payload.q, src: srcMatch[1] };
@@ -1602,7 +1283,8 @@ const OtakudesuAnime = {
             resolutionTasks.push(
               (async () => {
                 try {
-                  const resText = await fetchHtml(href);
+                  const safeHref = assertAllowedHost(href, OTAKUDESU_MIRROR_ALLOWED_HOSTS);
+                  const resText = await fetchHtml(safeHref);
                   const idMatch =
                     resText.match(/"id":"([A-Za-z0-9]+)"/) ||
                     resText.match(/pixeldrain\.com\/(?:u|api\/file)\/([A-Za-z0-9]+)/);
@@ -1641,7 +1323,8 @@ const OtakudesuAnime = {
             resolutionTasks.push(
               (async () => {
                 try {
-                  const resText = await fetchHtml(href);
+                  const safeHref = assertAllowedHost(href, OTAKUDESU_MIRROR_ALLOWED_HOSTS);
+                  const resText = await fetchHtml(safeHref);
                   const fMatch = resText.match(/https?:\/\/filedon\.co\/view\/[A-Za-z0-9_-]+/i);
                   if (fMatch) {
                     return {
@@ -1681,9 +1364,11 @@ const OtakudesuAnime = {
             resolutionTasks.push(
               (async () => {
                 try {
-                  const res = await fetch(href, {
+                  const safeHref = assertAllowedHost(href, OTAKUDESU_MIRROR_ALLOWED_HOSTS);
+                  const res = await fetch(safeHref, {
                     headers: BROWSER_HEADERS,
                     redirect: "follow",
+                    signal: AbortSignal.timeout(8000),
                   });
                   const finalUrl = res.url || "";
                   if (finalUrl.includes("vidhide") || finalUrl.includes("peytonepre") || finalUrl.includes("odvidhide") || finalUrl.includes("callistanise")) {
@@ -1878,6 +1563,7 @@ function parseAnimeIndoArticles(htmlBlock) {
 // 3. AnimeIndo Provider
 const AnimeIndoAnime = {
   baseUrl: "https://animeindo.me",
+  allowedHosts: ["animeindo.me"],
 
   async getLatest(page = 1) {
     const url = page > 1 ? `${this.baseUrl}/page/${page}/` : `${this.baseUrl}/`;
@@ -1903,8 +1589,16 @@ const AnimeIndoAnime = {
   },
 
   async getDetail(slug) {
-    const rawSlug = (slug || "").replace(/^[a-z0-9_-]+:/i, "").replace(/^\/+|\/+$/g, "");
-    const url = `${this.baseUrl}/anime/${rawSlug}/`;
+    const rawTarget = stripNonHttpProviderPrefix(slug, "animeindo");
+    let url;
+    let rawSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      rawSlug = parseSlug(url);
+    } else {
+      rawSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
+      url = `${this.baseUrl}/anime/${encodeURIComponent(rawSlug)}/`;
+    }
     let html = "";
     try {
       html = await fetchHtml(url);
@@ -1917,9 +1611,9 @@ const AnimeIndoAnime = {
       const altSlug = /-s\d+/i.test(rawSlug)
         ? rawSlug.replace(/-s(\d+)/i, "-season-$1")
         : rawSlug.replace(/-season-(\d+)/i, "-s$1");
-      if (altSlug !== slug) {
+      if (altSlug !== rawSlug) {
         try {
-          const altHtml = await fetchHtml(`${this.baseUrl}/anime/${altSlug}/`);
+          const altHtml = await fetchHtml(`${this.baseUrl}/anime/${encodeURIComponent(altSlug)}/`);
           if (/<div class=['"]eplister['"]/i.test(altHtml)) {
             html = altHtml;
           }
@@ -1930,11 +1624,11 @@ const AnimeIndoAnime = {
     // If still missing, search AnimeIndo to locate canonical series URL
     if (!/<div class=['"]eplister['"]/i.test(html)) {
       try {
-        const query = slug.replace(/[-_]+/g, " ");
+        const query = rawSlug.replace(/[-_]+/g, " ");
         const searchHtml = await fetchHtml(`${this.baseUrl}/?s=${encodeURIComponent(query)}`);
         const seriesMatch = /<a[^>]+href=['"]https:\/\/animeindo\.me\/anime\/([^\/'"]+)\/['"]/i.exec(searchHtml);
-        if (seriesMatch && seriesMatch[1] && seriesMatch[1] !== slug) {
-          const foundHtml = await fetchHtml(`${this.baseUrl}/anime/${seriesMatch[1]}/`);
+        if (seriesMatch && seriesMatch[1] && seriesMatch[1] !== rawSlug) {
+          const foundHtml = await fetchHtml(`${this.baseUrl}/anime/${encodeURIComponent(seriesMatch[1])}/`);
           if (/<div class=['"]eplister['"]/i.test(foundHtml)) {
             html = foundHtml;
           }
@@ -1992,8 +1686,8 @@ const AnimeIndoAnime = {
     let fallbackSynopsis = "";
     if (episodes.length === 0) {
       for (const epProbeUrl of [
-        `${this.baseUrl}/${slug}-episode-1-sub-indo/`,
-        `${this.baseUrl}/${slug}-episode-1/`,
+        `${this.baseUrl}/${encodeURIComponent(rawSlug)}-episode-1-sub-indo/`,
+        `${this.baseUrl}/${encodeURIComponent(rawSlug)}-episode-1/`,
       ]) {
         try {
           const epHtml = await fetchHtml(epProbeUrl);
@@ -2046,12 +1740,12 @@ const AnimeIndoAnime = {
   },
 
   async getEpisodeStreams(slugOrUrl) {
-    let resolved = slugOrUrl;
+    let resolved = stripNonHttpProviderPrefix(slugOrUrl, "animeindo");
     const compMatch =
       String(slugOrUrl).match(/^([a-z0-9_-]+):([a-z0-9_-]+):(\d+)$/i) ||
       String(slugOrUrl).match(/^([a-z0-9_-]+):(\d+)$/i);
     if (compMatch) {
-      const seriesSlug = compMatch[2] ? compMatch[2] : compMatch[1];
+      const seriesSlug = assertValidSlug(compMatch[2] ? compMatch[2] : compMatch[1]);
       const targetEpNum = parseInt(compMatch[2] ? compMatch[3] : compMatch[2], 10);
       try {
         const detail = await this.getDetail(seriesSlug);
@@ -2061,7 +1755,9 @@ const AnimeIndoAnime = {
         }
       } catch (e) {}
     }
-    const url = resolved.startsWith("http") ? resolved : `${this.baseUrl}/${resolved.replace(/^\/+|\/+$/g, "")}/`;
+    const url = /^https?:\/\//i.test(resolved)
+      ? assertAllowedHost(resolved, this.allowedHosts)
+      : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(resolved.replace(/^\/+|\/+$/g, ""), { allowSlash: true }))}/`;
     const html = await fetchHtml(url);
     const streams = [];
 
@@ -2074,7 +1770,7 @@ const AnimeIndoAnime = {
       if (!val || val === "") continue;
 
       try {
-        const decoded = Buffer.from(val, "base64").toString("utf-8");
+        const decoded = safeDecodeBase64(val);
         const srcMatch = /src=['"]([^'"]+)['"]/i.exec(decoded);
         if (srcMatch) {
           const streamUrl = srcMatch[1].trim();
@@ -2254,7 +1950,8 @@ const AnimeIndoAnime = {
 
     let url;
     if (genre) {
-      const genreSlug = genre.toLowerCase().trim().replace(/\s+/g, "-");
+      const safeGenre = assertValidQueryParam(genre, "genre");
+      const genreSlug = encodeURIComponent(safeGenre.toLowerCase().replace(/\s+/g, "-"));
       url = page > 1
         ? `${this.baseUrl}/genres/${genreSlug}/page/${page}/`
         : `${this.baseUrl}/genres/${genreSlug}/`;
@@ -2312,6 +2009,7 @@ const AnimeIndoAnime = {
 // 4. Kuramanime Provider
 const KuramanimeAnime = {
   baseUrl: "https://v20.kuramanime.ing",
+  allowedHosts: ["kuramanime.ing"],
   headers: {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -2404,8 +2102,16 @@ const KuramanimeAnime = {
   },
 
   async getDetail(slug) {
-    const id = this.extractId(slug);
-    const detailUrl = slug.startsWith("http") ? slug : `${this.baseUrl}/anime/${id}`;
+    const rawTarget = stripNonHttpProviderPrefix(slug, "kuramanime");
+    let detailUrl;
+    let id;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      detailUrl = assertAllowedHost(rawTarget, this.allowedHosts);
+      id = this.extractId(detailUrl);
+    } else {
+      id = assertValidSlug(this.extractId(rawTarget), { allowSlash: true });
+      detailUrl = `${this.baseUrl}/anime/${encodeSlugPath(id)}`;
+    }
     const html = await fetchHtml(detailUrl, this.headers);
 
     const titleMatch =
@@ -2487,7 +2193,10 @@ const KuramanimeAnime = {
   },
 
   async getEpisodeStreams(targetUrl) {
-    const fullUrl = targetUrl.startsWith("http") ? targetUrl : `${this.baseUrl}/${targetUrl.replace(/^\/+/, "")}`;
+    const rawTarget = stripNonHttpProviderPrefix(targetUrl, "kuramanime");
+    const fullUrl = /^https?:\/\//i.test(rawTarget)
+      ? assertAllowedHost(rawTarget, this.allowedHosts)
+      : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(rawTarget.replace(/^\/+/, ""), { allowSlash: true }))}`;
     let html = "";
     try {
       html = await fetchHtml(fullUrl, this.headers);
@@ -2592,6 +2301,7 @@ const KuramanimeAnime = {
 // 5. Nimegami Provider
 const NimegamiAnime = {
   baseUrl: "https://nimegami.id",
+  allowedHosts: ["nimegami.id"],
 
   cleanTitle(title) {
     if (!title) return "";
@@ -2730,8 +2440,16 @@ const NimegamiAnime = {
   },
 
   async getDetail(slug) {
-    const cleanSlug = this.extractSlug(slug);
-    const detailUrl = slug.startsWith("http") ? slug : `${this.baseUrl}/${cleanSlug}/`;
+    const rawTarget = stripNonHttpProviderPrefix(slug, "nimegami");
+    let detailUrl;
+    let cleanSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      detailUrl = assertAllowedHost(rawTarget, this.allowedHosts);
+      cleanSlug = this.extractSlug(detailUrl);
+    } else {
+      cleanSlug = assertValidSlug(this.extractSlug(rawTarget));
+      detailUrl = `${this.baseUrl}/${encodeURIComponent(cleanSlug)}/`;
+    }
     const html = await fetchHtml(detailUrl);
 
     const titleMatch =
@@ -2829,8 +2547,11 @@ const NimegamiAnime = {
   },
 
   async getEpisodeStreams(targetUrl) {
-    if (targetUrl.includes("/streaming/")) {
-      const fullUrl = targetUrl.startsWith("http") ? targetUrl : `${this.baseUrl}${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
+    const rawTarget = stripNonHttpProviderPrefix(targetUrl, "nimegami");
+    if (rawTarget.includes("/streaming/")) {
+      const fullUrl = /^https?:\/\//i.test(rawTarget)
+        ? assertAllowedHost(rawTarget, this.allowedHosts)
+        : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(rawTarget.replace(/^\/+/, ""), { allowSlash: true }))}`;
       try {
         const html = await fetchHtml(fullUrl);
         const playerMatch = /<main id=['"]player['"][^>]*data-src=['"]([^'"]+)['"][^>]*data-quality=['"]([^'"]*)['"]/i.exec(html);
@@ -2849,7 +2570,10 @@ const NimegamiAnime = {
       } catch {}
     }
 
-    const [animePageUrl, hash] = targetUrl.split("#");
+    const [rawPagePart, hash] = rawTarget.split("#");
+    const animePageUrl = /^https?:\/\//i.test(rawPagePart)
+      ? assertAllowedHost(rawPagePart, this.allowedHosts)
+      : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(rawPagePart.replace(/^\/+|\/+$/g, ""), { allowSlash: true }))}/`;
     const epNumMatch = hash?.match(/ep(?:isode)?[=_](\d+)/i);
     const targetEpNum = epNumMatch ? parseInt(epNumMatch[1], 10) : 1;
 
@@ -2922,7 +2646,7 @@ const NimegamiAnime = {
 
       if (base64Data) {
         try {
-          const decoded = atob(base64Data);
+          const decoded = safeDecodeBase64(base64Data);
           const parsed = JSON.parse(decoded);
           if (Array.isArray(parsed)) {
             for (const item of parsed) {
@@ -2953,20 +2677,6 @@ const NimegamiAnime = {
 // ----------------------------------------------------------------------------
 // SHARED ANIME STREAM & CANONICAL MERGE HELPERS
 // ----------------------------------------------------------------------------
-function safeDecodeBase64(b64) {
-  if (!b64) return "";
-  try {
-    if (typeof Buffer !== "undefined") {
-      return Buffer.from(b64, "base64").toString("utf-8");
-    }
-  } catch {}
-  try {
-    return atob(b64);
-  } catch {
-    return "";
-  }
-}
-
 function qualityRankValue(q) {
   const m = /(\d+)/.exec(String(q || ""));
   return m ? parseInt(m[1], 10) : 0;
@@ -2992,7 +2702,7 @@ function normalizePlayableMirror(providerLabel, rawLabel, rawUrl, referer) {
   if (streamUrl.startsWith("//")) streamUrl = `https:${streamUrl}`;
   if (!streamUrl.startsWith("http")) return null;
 
-  // Unwrap AnimeSail popup/?url=... wrapper (used for Pixeldrain links)
+  // Unwrap popup/?url=... wrapper (used for Pixeldrain redirect links)
   if (/\/popup\/\?url=/i.test(streamUrl)) {
     try {
       const parsed = new URL(streamUrl);
@@ -3131,643 +2841,13 @@ function dedupeAndSortStreams(streams) {
   return out;
 }
 
-// ----------------------------------------------------------------------------
-// 6. AnimeSail Provider (Classic + Movies + Ongoing + Donghua, Pixeldrain + MP4Upload)
-// ----------------------------------------------------------------------------
-const AnimeSailAnime = {
-  baseUrl: "https://anisail.com",
-
-  stripSidebar(html) {
-    return (html || "").split(/<aside\b|<div[^>]+id=['"]sidebar['"]|<div[^>]+class=['"][^'"]*sidebar[^'"]*['"]|<footer\b/i)[0] || html || "";
-  },
-
-  parseCards(html, preferBsz = false) {
-    const main = this.stripSidebar(html);
-    const items = [];
-    const seen = new Set();
-    const regex = preferBsz
-      ? /<article[^>]*class=['"][^'"]*\bbsz\b[^'"]*['"][^>]*>([\s\S]*?)<\/article>/gi
-      : /<article[^>]*class=['"][^'"]*\bbsz?\b[^'"]*['"][^>]*>([\s\S]*?)<\/article>/gi;
-    let match;
-
-    while ((match = regex.exec(main)) !== null) {
-      const block = match[1];
-      const hrefMatch = /<a[^>]+href=['"]([^'"]+)['"]/i.exec(block);
-      const titleMatch =
-        /<h2[^>]*>([\s\S]*?)<\/h2>/i.exec(block) ||
-        /<a[^>]+title=['"]([^'"]+)['"]/i.exec(block);
-      const imgMatch = /<img[^>]+(?:data-src|data-lazy-src|src)=['"]([^'"]+)['"]/i.exec(block);
-      const metaSpanMatch = /<div class=['"]tt['"][^>]*>[\s\S]*?<span>([^<]+)<\/span>/i.exec(block);
-
-      if (!hrefMatch || !titleMatch) continue;
-      const rawHref = hrefMatch[1].trim();
-      if (rawHref.includes("/batch/")) continue;
-
-      const epNum = extractEpisodeNumber(titleMatch[1], rawHref);
-      const sourceId = parseSlug(rawHref)
-        .replace(/-episode-\d+.*$/i, "")
-        .replace(/-(?:subtitle-indonesia|sub-indo|sub-id)$/i, "");
-      const title = cleanAnimeTitle(decodeHtmlEntities(titleMatch[1]));
-      if (!sourceId || !title || seen.has(sourceId) || isNsfwAnimeItem(title, sourceId)) continue;
-      seen.add(sourceId);
-
-      let type = "TV";
-      let status;
-      if (metaSpanMatch) {
-        const metaText = metaSpanMatch[1];
-        if (/movie/i.test(metaText)) type = "Movie";
-        else if (/ova/i.test(metaText)) type = "OVA";
-        else if (/ona|donghua/i.test(metaText)) type = "ONA";
-        else if (/special/i.test(metaText)) type = "Special";
-        if (/completed|tamat/i.test(metaText)) status = "Completed";
-        else if (/ongoing/i.test(metaText)) status = "Ongoing";
-      }
-
-      items.push({
-        sourceId,
-        provider: "animesail",
-        title,
-        coverImage: sanitizeCover(imgMatch?.[1]),
-        latestEpisode: epNum ? `Episode ${epNum}` : undefined,
-        type,
-        ...(status ? { status } : {}),
-      });
-    }
-    return items;
-  },
-
-  async search(query, page = 1) {
-    const url = page > 1
-      ? `${this.baseUrl}/page/${page}/?s=${encodeURIComponent(query)}`
-      : `${this.baseUrl}/?s=${encodeURIComponent(query)}`;
-    const html = await fetchHtml(url, undefined, 6000);
-    const bsz = this.parseCards(html, true);
-    return bsz.length > 0 ? bsz : this.parseCards(html, false);
-  },
-
-  async getLatest(page = 1) {
-    const url = page > 1 ? `${this.baseUrl}/page/${page}/` : `${this.baseUrl}/`;
-    const html = await fetchHtml(url, undefined, 6000);
-    return this.parseCards(html, false);
-  },
-
-  async getCatalog(page = 1, options = {}) {
-    const genre = options.genre;
-    if (genre) {
-      const gSlug = genre.toLowerCase().trim().replace(/\s+/g, "-");
-      const url = page > 1
-        ? `${this.baseUrl}/genres/${gSlug}/page/${page}/`
-        : `${this.baseUrl}/genres/${gSlug}/`;
-      const html = await fetchHtml(url, undefined, 6000);
-      const bsz = this.parseCards(html, true);
-      return bsz.length > 0 ? bsz : this.parseCards(html, false);
-    }
-    return this.getLatest(page);
-  },
-
-  async getFeed() {
-    const items = await this.getLatest(1);
-    return {
-      featured: items.slice(0, 5),
-      latestEpisodes: items,
-      ongoing: items,
-      popular: items.slice(0, 10),
-    };
-  },
-
-  async getDetail(slug) {
-    const cleanSlug = (slug || "")
-      .replace(/^[a-z0-9_-]+:/i, "")
-      .replace(/^\/+|\/+$/g, "")
-      .replace(/-episode-\d+.*$/i, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/anime/${cleanSlug}/`;
-    const html = await fetchHtml(url, undefined, 7000);
-    const main = this.stripSidebar(html);
-
-    const h1Match = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(main);
-    const title = h1Match ? cleanAnimeTitle(decodeHtmlEntities(h1Match[1])) : cleanSlug;
-
-    const ogImg =
-      /<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]/i.exec(html)?.[1] ||
-      /<meta[^>]+content=['"]([^'"]+)['"][^>]+property=['"]og:image['"]/i.exec(html)?.[1] ||
-      /<div[^>]+class=['"][^'"]*entry-content[^'"]*['"][^>]*>[\s\S]*?<img[^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(main)?.[1];
-
-    const synMatch =
-      /<div[^>]+class=['"][^'"]*serial-info[^'"]*['"][^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i.exec(main) ||
-      /<div[^>]+class=['"][^'"]*entry-content[^'"]*['"][^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i.exec(main);
-    const synopsis = synMatch
-      ? decodeHtmlEntities(synMatch[1].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim()
-      : undefined;
-
-    const typeMatch = /<th[^>]*>\s*Tipe\s*:?\s*<\/th>\s*<td[^>]*>([^<]+)<\/td>/i.exec(main);
-    const scoreMatch = /<th[^>]*>\s*Skor(?:\s+Anime)?\s*:?\s*<\/th>\s*<td[^>]*>\s*([0-9.]+)/i.exec(main);
-    const statusMatch = /<th[^>]*>\s*Status\s*:?\s*<\/th>\s*<td[^>]*>([^<]+)<\/td>/i.exec(main);
-    const totalEpMatch = /<th[^>]*>\s*Jumlah\s+Episode\s*:?\s*<\/th>\s*<td[^>]*>\s*(\d+)/i.exec(main);
-    const yearMatch = /<th[^>]*>\s*(?:Rilis|Tahun|Aired|Tayang)[^<]*<\/th>\s*<td[^>]*>[\s\S]*?\b(19\d\d|20\d\d)\b/i.exec(main);
-
-    const genres = [];
-    const genreRowMatch = /<th[^>]*>\s*Genre\s*:?\s*<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(main);
-    if (genreRowMatch) {
-      const gRegex = /<a[^>]*>([^<]+)<\/a>/gi;
-      let gm;
-      while ((gm = gRegex.exec(genreRowMatch[1])) !== null) {
-        const g = decodeHtmlEntities(gm[1]).trim();
-        if (g && !genres.includes(g)) genres.push(g);
-      }
-    }
-
-    const episodes = [];
-    const seenEpUrls = new Set();
-    const daftarMatch = /<ul[^>]+class=['"][^'"]*daftar[^'"]*['"][^>]*>([\s\S]*?)<\/ul>/i.exec(main);
-    const epArea = daftarMatch ? daftarMatch[1] : main;
-    const epRegex = /<a[^>]+href=['"]((?:https?:\/\/anisail\.com)?\/[^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
-    let em;
-    while ((em = epRegex.exec(epArea)) !== null) {
-      let epUrl = em[1].trim();
-      if (epUrl.startsWith("/")) epUrl = `${this.baseUrl}${epUrl}`;
-      if (seenEpUrls.has(epUrl) || /\/anime\/|\/genres\/|\/batch\//i.test(epUrl)) continue;
-      if (!daftarMatch && !/-episode-|-movie-|-ova-|-special-/i.test(epUrl)) continue;
-      seenEpUrls.add(epUrl);
-
-      const rawLabel = decodeHtmlEntities(em[2].replace(/<[^>]+>/g, "")).trim();
-      const num = extractEpisodeNumber(rawLabel, epUrl) ?? (episodes.length + 1);
-      episodes.push({
-        episodeNumber: num,
-        episodeLabel: num ? `Episode ${num}` : rawLabel || "Episode",
-        providerEpisodeUrl: epUrl,
-      });
-    }
-
-    episodes.sort((a, b) => (a.episodeNumber || 0) - (b.episodeNumber || 0));
-
-    return {
-      sourceId: cleanSlug,
-      provider: "animesail",
-      title,
-      synopsis,
-      coverImage: sanitizeCover(ogImg),
-      status: statusMatch ? statusMatch[1].trim() : "Ongoing",
-      totalEpisodes: totalEpMatch ? parseInt(totalEpMatch[1], 10) : undefined,
-      type: typeMatch ? typeMatch[1].trim() : "TV",
-      rating: scoreMatch ? parseFloat(scoreMatch[1]) : undefined,
-      releaseYear: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
-      genres,
-      episodes,
-    };
-  },
-
-  async getEpisodeStreams(slugOrUrl) {
-    const cleanTarget = String(slugOrUrl || "").replace(/^animesail:/i, "").trim();
-    const url = cleanTarget.startsWith("http")
-      ? cleanTarget
-      : `${this.baseUrl}/${cleanTarget.replace(/^\/+|\/+$/g, "")}/`;
-    const html = await fetchHtml(url, undefined, 7000);
-    const streams = [];
-
-    const optRegex = /<option[^>]+data-em=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/option>/gi;
-    let m;
-    while ((m = optRegex.exec(html)) !== null) {
-      const decoded = safeDecodeBase64(m[1]);
-      const label = m[2].replace(/<[^>]+>/g, "").trim();
-      const srcMatch = /src=['"]([^'"]+)['"]/i.exec(decoded);
-      if (!srcMatch) continue;
-      const stream = normalizePlayableMirror("AnimeSail", label, srcMatch[1], `${this.baseUrl}/`);
-      if (stream) streams.push(stream);
-    }
-
-    // Fallback default #pembed data-default
-    if (streams.length === 0) {
-      const defMatch = /id=['"]pembed['"][^>]+data-default=['"]([^'"]+)['"]/i.exec(html);
-      if (defMatch) {
-        const decoded = safeDecodeBase64(defMatch[1]);
-        const srcMatch = /src=['"]([^'"]+)['"]/i.exec(decoded);
-        if (srcMatch) {
-          const stream = normalizePlayableMirror("AnimeSail", "720p", srcMatch[1], `${this.baseUrl}/`);
-          if (stream) streams.push(stream);
-        }
-      }
-    }
-
-    return dedupeAndSortStreams(streams);
-  },
-};
 
 // ----------------------------------------------------------------------------
-// 7. Animasu Provider (Huge Catalog + 1080p Vidhide, Blogger, YourUpload)
-// ----------------------------------------------------------------------------
-const AnimasuAnime = {
-  baseUrl: "https://animasu.love",
-
-  stripSidebar(html) {
-    return (html || "").split(/<aside\b|<div[^>]+id=['"]sidebar['"]|<footer\b/i)[0] || html || "";
-  },
-
-  parseCards(html) {
-    const main = this.stripSidebar(html);
-    const items = [];
-    const seen = new Set();
-    const chunks = main.split(/<div class=['"]bs['"][^>]*>/i).slice(1);
-
-    for (const block of chunks) {
-      const hrefMatch = /<a[^>]+href=['"](https?:\/\/[^'"]*animasu[^'"]*\/anime\/[^'"]+)['"]/i.exec(block)
-        || /<a[^>]+href=['"]([^'"]+)['"]/i.exec(block);
-      const titleMatch =
-        /<div class=['"]tt['"][^>]*>([\s\S]*?)<\/div>/i.exec(block) ||
-        /<a[^>]+title=['"]([^'"]+)['"]/i.exec(block);
-      const imgMatch = /<img[^>]+(?:data-src|data-lazy-src|src)=['"]([^'"]+)['"]/i.exec(block);
-      const typeMatch = /<div class=['"]typez[^'"]*['"][^>]*>([^<]+)<\/div>/i.exec(block);
-      const epMatch = /<span class=['"]epx['"][^>]*>([^<]+)<\/span>/i.exec(block);
-
-      if (!hrefMatch || !titleMatch) continue;
-      const sourceId = parseSlug(hrefMatch[1]).replace(/-episode-\d+.*$/i, "");
-      const title = cleanAnimeTitle(decodeHtmlEntities(titleMatch[1]));
-      if (!sourceId || !title || seen.has(sourceId) || isNsfwAnimeItem(title, sourceId)) continue;
-      seen.add(sourceId);
-
-      const rawEp = epMatch ? epMatch[1].trim() : undefined;
-      const isCompleted = rawEp && /selesai|tamat|completed/i.test(rawEp);
-      items.push({
-        sourceId,
-        provider: "animasu",
-        title,
-        coverImage: sanitizeCover(imgMatch?.[1]),
-        latestEpisode: rawEp && !isCompleted ? rawEp : undefined,
-        status: isCompleted ? "Completed" : "Ongoing",
-        type: typeMatch ? typeMatch[1].trim() : "TV",
-      });
-    }
-    return items;
-  },
-
-  async search(query, page = 1) {
-    const url = page > 1
-      ? `${this.baseUrl}/page/${page}/?s=${encodeURIComponent(query)}`
-      : `${this.baseUrl}/?s=${encodeURIComponent(query)}`;
-    const html = await fetchHtml(url, undefined, 6000);
-    return this.parseCards(html);
-  },
-
-  async getLatest(page = 1) {
-    const url = page > 1
-      ? `${this.baseUrl}/pencarian/?urutan=update&halaman=${page}`
-      : `${this.baseUrl}/`;
-    const html = await fetchHtml(url, undefined, 6000);
-    return this.parseCards(html);
-  },
-
-  async getCatalog(page = 1, options = {}) {
-    const params = ["urutan=baru"];
-    if (page > 1) params.push(`halaman=${page}`);
-    if (options.status && options.status !== "all") {
-      params.push(`status=${encodeURIComponent(options.status === "completed" ? "Selesai" : "Sedang+Tayang")}`);
-    }
-    if (options.format && options.format !== "all") {
-      params.push(`tipe=${encodeURIComponent(options.format)}`);
-    }
-    if (options.genre) {
-      params.push(`genre[]=${encodeURIComponent(options.genre.toLowerCase().replace(/\s+/g, "-"))}`);
-    }
-    const html = await fetchHtml(`${this.baseUrl}/pencarian/?${params.join("&")}`, undefined, 6000);
-    return this.parseCards(html);
-  },
-
-  async getFeed() {
-    const items = await this.getLatest(1);
-    return {
-      featured: items.slice(0, 5),
-      latestEpisodes: items,
-      ongoing: items,
-      popular: items.slice(0, 10),
-    };
-  },
-
-  async getDetail(slug) {
-    const cleanSlug = (slug || "").replace(/^[a-z0-9_-]+:/i, "").replace(/^\/+|\/+$/g, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/anime/${cleanSlug}/`;
-    const html = await fetchHtml(url, undefined, 7000);
-    const main = this.stripSidebar(html);
-
-    const h1Match =
-      /<h1[^>]*itemprop=['"]headline['"][^>]*>([\s\S]*?)<\/h1>/i.exec(main) ||
-      /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(main);
-    const title = h1Match ? cleanAnimeTitle(decodeHtmlEntities(h1Match[1])) : cleanSlug;
-
-    const imgMatch =
-      /<div class=['"]bigcontent['"][^>]*>[\s\S]*?<img[^>]+(?:data-src|src)=['"]([^'"]+)['"]/i.exec(main) ||
-      /<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]/i.exec(html);
-
-    const synMatch = /<div class=['"]sinopsis['"][^>]*>([\s\S]*?)<\/div>/i.exec(main);
-    const synopsis = synMatch
-      ? decodeHtmlEntities(synMatch[1].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim()
-      : undefined;
-
-    const speMatch = /<div class=['"]spe['"][^>]*>([\s\S]*?)<\/div>/i.exec(main);
-    const speHtml = speMatch ? speMatch[1] : main;
-    const statusMatch = /<b>Status:<\/b>\s*([^<]+)/i.exec(speHtml);
-    const typeMatch = /<b>Jenis:<\/b>\s*([^<]+)/i.exec(speHtml);
-    const scoreMatch = /<b>(?:Skor|Rating):<\/b>\s*([0-9.]+)/i.exec(speHtml);
-    const yearMatch = /<b>Rilis:<\/b>[^<]*\b(19\d\d|20\d\d)\b/i.exec(speHtml);
-
-    const genres = [];
-    const gRegex = /<a[^>]+href=['"][^'"]*\/genre\/[^'"]+['"][^>]*>([^<]+)<\/a>/gi;
-    let gm;
-    while ((gm = gRegex.exec(speHtml)) !== null) {
-      const g = decodeHtmlEntities(gm[1]).trim();
-      if (g && !genres.includes(g)) genres.push(g);
-    }
-
-    const episodes = [];
-    const seenUrls = new Set();
-    const epListMatch = /<ul[^>]+id=['"]daftarepisode['"][^>]*>([\s\S]*?)<\/ul>/i.exec(main);
-    const epArea = epListMatch ? epListMatch[1] : main;
-    const epRegex = /<span class=['"]lchx['"][^>]*>\s*<a[^>]+href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
-    let em;
-    while ((em = epRegex.exec(epArea)) !== null) {
-      const epUrl = em[1].trim();
-      if (seenUrls.has(epUrl)) continue;
-      seenUrls.add(epUrl);
-      const rawLabel = decodeHtmlEntities(em[2].replace(/<[^>]+>/g, "")).trim();
-      const num = extractEpisodeNumber(rawLabel, epUrl) ?? (episodes.length + 1);
-      episodes.push({
-        episodeNumber: num,
-        episodeLabel: num ? `Episode ${num}` : rawLabel || "Episode",
-        providerEpisodeUrl: epUrl,
-      });
-    }
-
-    episodes.sort((a, b) => (a.episodeNumber || 0) - (b.episodeNumber || 0));
-
-    let status = statusMatch ? statusMatch[1].trim() : "Ongoing";
-    if (/selesai|tamat/i.test(status)) status = "Completed";
-    else if (/sedang|tayang|ongoing/i.test(status)) status = "Ongoing";
-
-    return {
-      sourceId: cleanSlug,
-      provider: "animasu",
-      title,
-      synopsis,
-      coverImage: sanitizeCover(imgMatch?.[1]),
-      status,
-      type: typeMatch ? typeMatch[1].trim() : "TV",
-      rating: scoreMatch ? parseFloat(scoreMatch[1]) : undefined,
-      releaseYear: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
-      genres,
-      episodes,
-    };
-  },
-
-  async getEpisodeStreams(slugOrUrl) {
-    const cleanTarget = String(slugOrUrl || "").replace(/^animasu:/i, "").trim();
-    const url = cleanTarget.startsWith("http")
-      ? cleanTarget
-      : `${this.baseUrl}/${cleanTarget.replace(/^\/+|\/+$/g, "")}/`;
-    const html = await fetchHtml(url, undefined, 7000);
-    const streams = [];
-
-    const optRegex = /<option[^>]+value=['"]([^'"]{12,})['"][^>]*>([\s\S]*?)<\/option>/gi;
-    let m;
-    while ((m = optRegex.exec(html)) !== null) {
-      const decoded = safeDecodeBase64(m[1]);
-      if (!decoded || (!decoded.includes("http") && !decoded.includes("iframe"))) continue;
-      const label = m[2].replace(/<[^>]+>/g, "").trim();
-      const srcMatch = /src=['"]([^'"]+)['"]/i.exec(decoded);
-      if (!srcMatch) continue;
-      const stream = normalizePlayableMirror("Animasu", label, srcMatch[1], `${this.baseUrl}/`);
-      if (stream) streams.push(stream);
-    }
-
-    return dedupeAndSortStreams(streams);
-  },
-};
-
-// ----------------------------------------------------------------------------
-// 8. Sokuja Provider (JSON Search API + Direct 1080p/720p/480p MP4 CDN)
-// ----------------------------------------------------------------------------
-const SokujaAnime = {
-  baseUrl: "https://x6.sokuja.uk",
-
-  cleanCover(raw) {
-    if (!raw) return undefined;
-    let cleaned = decodeHtmlEntities(String(raw)).trim();
-    if (cleaned.includes("/_next/image/")) {
-      const m = /[?&]url=([^&]+)/i.exec(cleaned);
-      if (m) {
-        try { cleaned = decodeURIComponent(m[1]); } catch {}
-      }
-    }
-    if (cleaned.startsWith("//")) cleaned = `https:${cleaned}`;
-    if (cleaned.startsWith("/")) cleaned = `${this.baseUrl}${cleaned}`;
-    return sanitizeCover(cleaned);
-  },
-
-  parseGridCards(html) {
-    const items = [];
-    const seen = new Set();
-    const cardRegex = /<a[^>]+href=['"](\/anime\/(?!list-mode|\?)[^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
-    let m;
-    while ((m = cardRegex.exec(html)) !== null) {
-      const href = m[1];
-      const inner = m[2];
-      const sourceId = parseSlug(href);
-      if (!sourceId || seen.has(sourceId)) continue;
-      const altMatch = /<img[^>]+alt=['"]([^'"]+)['"]/i.exec(inner);
-      const hMatch = /<h[234][^>]*>([\s\S]*?)<\/h[234]>/i.exec(inner);
-      const title = cleanAnimeTitle(decodeHtmlEntities(altMatch?.[1] || hMatch?.[1] || ""));
-      if (!title || isNsfwAnimeItem(title, sourceId)) continue;
-
-      const srcSetMatch = /<img[^>]+srcSet=['"]([^'"]+)['"]/i.exec(inner);
-      const srcMatch = /<img[^>]+src=['"]([^'"]+)['"]/i.exec(inner);
-      let rawImg = srcMatch?.[1] || srcSetMatch?.[1]?.split(/\s+/)[0];
-      seen.add(sourceId);
-      items.push({
-        sourceId,
-        provider: "sokuja",
-        title,
-        coverImage: this.cleanCover(rawImg),
-        type: "TV",
-        status: "Ongoing",
-      });
-    }
-    return items;
-  },
-
-  async search(query) {
-    const url = `${this.baseUrl}/api/search/?q=${encodeURIComponent(query)}`;
-    const text = await fetchHtml(url, {
-      ...BROWSER_HEADERS,
-      Accept: "application/json",
-      Referer: `${this.baseUrl}/`,
-    }, 5500);
-    const parsed = JSON.parse(text);
-    const list = Array.isArray(parsed?.results) ? parsed.results : [];
-    const items = [];
-    const seen = new Set();
-    for (const r of list) {
-      const sourceId = String(r.slug || r.id || "").trim();
-      const title = cleanAnimeTitle(decodeHtmlEntities(r.title || ""));
-      if (!sourceId || !title || seen.has(sourceId) || isNsfwAnimeItem(title, sourceId)) continue;
-      seen.add(sourceId);
-      const rating = r.score ? parseFloat(r.score) : undefined;
-      items.push({
-        sourceId,
-        provider: "sokuja",
-        title,
-        coverImage: this.cleanCover(r.coverUrl || r.thumbnailUrl),
-        type: r.type || "TV",
-        status: r.status || "Ongoing",
-        rating: Number.isFinite(rating) && rating > 0 ? rating : undefined,
-        releaseYear: Number.isFinite(Number(r.year)) ? Number(r.year) : undefined,
-      });
-    }
-    return items;
-  },
-
-  async getLatest(page = 1) {
-    const url = page > 1
-      ? `${this.baseUrl}/anime/?order=update&page=${page}`
-      : `${this.baseUrl}/anime/?order=update`;
-    const html = await fetchHtml(url, undefined, 6000);
-    return this.parseGridCards(html);
-  },
-
-  async getCatalog(page = 1, options = {}) {
-    const params = ["order=update"];
-    if (page > 1) params.push(`page=${page}`);
-    if (options.status && options.status !== "all") params.push(`status=${encodeURIComponent(options.status)}`);
-    if (options.format && options.format !== "all") params.push(`type=${encodeURIComponent(options.format)}`);
-    const html = await fetchHtml(`${this.baseUrl}/anime/?${params.join("&")}`, undefined, 6000);
-    return this.parseGridCards(html);
-  },
-
-  async getFeed() {
-    const items = await this.getLatest(1);
-    return {
-      featured: items.slice(0, 5),
-      latestEpisodes: items,
-      ongoing: items,
-      popular: items.slice(0, 10),
-    };
-  },
-
-  async getDetail(slug) {
-    const cleanSlug = (slug || "").replace(/^[a-z0-9_-]+:/i, "").replace(/^\/+|\/+$/g, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/anime/${cleanSlug}/`;
-    const html = await fetchHtml(url, undefined, 7000);
-
-    const h1Match = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
-    const title = h1Match ? cleanAnimeTitle(decodeHtmlEntities(h1Match[1])) : cleanSlug;
-    const ogImg =
-      /<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]/i.exec(html)?.[1] ||
-      /<meta[^>]+content=['"]([^'"]+)['"][^>]+property=['"]og:image['"]/i.exec(html)?.[1];
-    const descMatch =
-      /<meta[^>]+name=['"]description['"][^>]+content=['"]([^'"]+)['"]/i.exec(html)?.[1] ||
-      /<meta[^>]+property=['"]og:description['"][^>]+content=['"]([^'"]+)['"]/i.exec(html)?.[1];
-    const synopsis = descMatch
-      ? decodeHtmlEntities(descMatch).replace(/^Nonton\s+dan\s+Download\s+(?:Batch\s+)?/i, "").trim()
-      : undefined;
-
-    const genres = [];
-    const gRegex = /\/genre\/([a-z0-9-]+)\//gi;
-    let gm;
-    while ((gm = gRegex.exec(html)) !== null) {
-      const g = gm[1].split("-").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
-      if (g && !genres.includes(g)) genres.push(g);
-    }
-
-    const baseSlugPrefix = cleanSlug.replace(/-(?:subtitle-indonesia|sub-indo|sub-id)$/i, "");
-    const episodes = [];
-    const seenUrls = new Set();
-    const epRegex = /<a[^>]+href=['"](\/[^'"]*-episode-[^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
-    let em;
-    while ((em = epRegex.exec(html)) !== null) {
-      const relHref = em[1].trim();
-      const lowerHref = relHref.toLowerCase();
-      // Keep only episodes belonging to this anime slug (ignore sidebar/latest widgets)
-      if (!lowerHref.includes(baseSlugPrefix.toLowerCase().slice(0, Math.min(18, baseSlugPrefix.length)))) {
-        continue;
-      }
-      const fullUrl = `${this.baseUrl}${relHref}`;
-      if (seenUrls.has(fullUrl)) continue;
-      seenUrls.add(fullUrl);
-      const rawLabel = decodeHtmlEntities(em[2].replace(/<[^>]+>/g, "")).trim();
-      const num = extractEpisodeNumber(rawLabel, relHref);
-      if (num === undefined) continue;
-      episodes.push({
-        episodeNumber: num,
-        episodeLabel: `Episode ${num}`,
-        providerEpisodeUrl: fullUrl,
-      });
-    }
-
-    episodes.sort((a, b) => (a.episodeNumber || 0) - (b.episodeNumber || 0));
-
-    return {
-      sourceId: cleanSlug,
-      provider: "sokuja",
-      title,
-      synopsis,
-      coverImage: this.cleanCover(ogImg),
-      status: /completed|tamat|selesai/i.test(html) && !/status["':\s]+ongoing/i.test(html) ? "Completed" : "Ongoing",
-      type: "TV",
-      genres: genres.slice(0, 12),
-      episodes,
-    };
-  },
-
-  async getEpisodeStreams(slugOrUrl) {
-    const cleanTarget = String(slugOrUrl || "").replace(/^sokuja:/i, "").trim();
-    const epUrl = cleanTarget.startsWith("http")
-      ? cleanTarget
-      : `${this.baseUrl}/${cleanTarget.replace(/^\/+|\/+$/g, "")}/`;
-    const html = await fetchHtml(epUrl, undefined, 7000);
-    const idMatch = /\\?"episodeId\\?":(\d+)/i.exec(html);
-    if (!idMatch) return [];
-
-    const episodeId = idMatch[1];
-    const apiRes = await fetchHtml(`${this.baseUrl}/api/video-mirrors/?e=${episodeId}`, {
-      ...BROWSER_HEADERS,
-      Accept: "application/json",
-      Referer: epUrl,
-    }, 6000);
-    const data = JSON.parse(apiRes);
-    const mirrors = Array.isArray(data?.mirrors) ? data.mirrors : [];
-    const streams = [];
-
-    for (const mirror of mirrors) {
-      const embedUrl = String(mirror.embedUrl || "").trim();
-      if (!embedUrl.startsWith("http")) continue;
-      const quality = inferQualityFromText(mirror.quality, embedUrl);
-      const qUpper = quality.toUpperCase();
-      const isDirectMp4 = mirror.embedType === "mp4" || /\.mp4(?:$|[?#])/i.test(embedUrl);
-      const isDirectHls = mirror.embedType === "m3u8" || /\.m3u8(?:$|[?#])/i.test(embedUrl);
-
-      if (isDirectMp4 || isDirectHls) {
-        streams.push({
-          server: `Sokuja • Direct ${qUpper}`,
-          type: isDirectHls ? "m3u8" : "mp4",
-          url: embedUrl,
-          quality,
-          isEmbed: false,
-          headers: {
-            Referer: `${this.baseUrl}/`,
-            "User-Agent": BROWSER_HEADERS["User-Agent"],
-          },
-        });
-      } else {
-        const normalized = normalizePlayableMirror("Sokuja", mirror.quality || mirror.serverName, embedUrl, `${this.baseUrl}/`);
-        if (normalized) streams.push(normalized);
-      }
-    }
-
-    return dedupeAndSortStreams(streams);
-  },
-};
-
-// ----------------------------------------------------------------------------
-// 9. Oploverz Provider (Fast Ongoing + Movies, Blogger/GoogleVideo Direct MP4)
+// 6. Oploverz Provider (Fast Ongoing + Movies, Blogger/GoogleVideo Direct MP4)
 // ----------------------------------------------------------------------------
 const OploverzAnime = {
   baseUrl: "https://oploverz.ch",
+  allowedHosts: ["oploverz.ch"],
 
   stripSidebar(html) {
     return (html || "").split(/<aside\b|<div[^>]+id=['"]sidebar['"]|<footer\b/i)[0] || html || "";
@@ -3849,8 +2929,16 @@ const OploverzAnime = {
   },
 
   async getDetail(slug) {
-    const cleanSlug = (slug || "").replace(/^[a-z0-9_-]+:/i, "").replace(/^\/+|\/+$/g, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/series/${cleanSlug}/`;
+    const rawTarget = stripNonHttpProviderPrefix(slug, "oploverz");
+    let url;
+    let cleanSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      cleanSlug = parseSlug(url);
+    } else {
+      cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
+      url = `${this.baseUrl}/series/${encodeURIComponent(cleanSlug)}/`;
+    }
     const html = await fetchHtml(url, undefined, 7000);
     const main = this.stripSidebar(html);
 
@@ -3926,10 +3014,10 @@ const OploverzAnime = {
   },
 
   async getEpisodeStreams(slugOrUrl) {
-    const cleanTarget = String(slugOrUrl || "").replace(/^oploverz:/i, "").trim();
-    const url = cleanTarget.startsWith("http")
-      ? cleanTarget
-      : `${this.baseUrl}/${cleanTarget.replace(/^\/+|\/+$/g, "")}/`;
+    const cleanTarget = stripNonHttpProviderPrefix(slugOrUrl, "oploverz");
+    const url = /^https?:\/\//i.test(cleanTarget)
+      ? assertAllowedHost(cleanTarget, this.allowedHosts)
+      : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(cleanTarget.replace(/^\/+|\/+$/g, ""), { allowSlash: true }))}/`;
     const html = await fetchHtml(url, undefined, 7000);
     const streams = [];
 
@@ -3960,10 +3048,11 @@ const OploverzAnime = {
 };
 
 // ----------------------------------------------------------------------------
-// 10. YLnime Provider (Zero-Cloudflare LiteSpeed! Classics, Movies, Ongoing, Direct MP4)
+// 7. YLnime Provider (Zero-Cloudflare LiteSpeed! Classics, Movies, Ongoing, Direct MP4)
 // ----------------------------------------------------------------------------
 const YlnimeAnime = {
   baseUrl: "https://ylnime.com",
+  allowedHosts: ["ylnime.com"],
 
   decodeLink(rawLink) {
     if (!rawLink || typeof rawLink !== "string") return "";
@@ -4048,11 +3137,19 @@ const YlnimeAnime = {
   },
 
   async getDetail(slug) {
-    const cleanSlug = (slug || "")
-      .replace(/^ylnime:/i, "")
-      .replace(/^https?:\/\/[^/]+\/\?series=/i, "")
-      .replace(/&.*$/, "")
-      .replace(/^\/+|\/+$/g, "");
+    const rawTarget = stripNonHttpProviderPrefix(slug, "ylnime");
+    let cleanSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      const safeUrl = assertAllowedHost(rawTarget, this.allowedHosts);
+      const parsed = new URL(safeUrl);
+      cleanSlug = assertValidSlug((parsed.searchParams.get("series") || parseSlug(safeUrl)).replace(/^\/+|\/+$/g, ""));
+    } else {
+      cleanSlug = assertValidSlug(
+        rawTarget
+          .replace(/&.*$/, "")
+          .replace(/^\/+|\/+$/g, "")
+      );
+    }
     const url = `${this.baseUrl}/?series=${encodeURIComponent(cleanSlug)}`;
     const html = await fetchHtml(url, undefined, 7000);
     const body = html.split(/<body/i)[1] || html;
@@ -4114,10 +3211,14 @@ const YlnimeAnime = {
   },
 
   async getEpisodeStreams(slugOrUrl) {
-    const cleanTarget = String(slugOrUrl || "").replace(/^ylnime:/i, "").trim();
-    const epUrl = cleanTarget.startsWith("http")
-      ? cleanTarget
-      : (cleanTarget.startsWith("?") ? `${this.baseUrl}/${cleanTarget}` : `${this.baseUrl}/?${cleanTarget}`);
+    const cleanTarget = stripNonHttpProviderPrefix(slugOrUrl, "ylnime");
+    let epUrl;
+    if (/^https?:\/\//i.test(cleanTarget)) {
+      epUrl = assertAllowedHost(cleanTarget, this.allowedHosts);
+    } else {
+      const safeQuery = assertValidSlug(cleanTarget, { allowQuery: true });
+      epUrl = safeQuery.startsWith("?") ? `${this.baseUrl}/${safeQuery}` : `${this.baseUrl}/?${safeQuery}`;
+    }
     const html = await fetchHtml(epUrl, undefined, 7000);
     const streams = [];
 
@@ -4166,10 +3267,11 @@ const YlnimeAnime = {
 };
 
 // ----------------------------------------------------------------------------
-// 11. Anoboy Provider (Fast Ongoing + Movies, Blogger/GoogleVideo Direct MP4)
+// 8. Anoboy Provider (Fast Ongoing + Movies, Blogger/GoogleVideo Direct MP4)
 // ----------------------------------------------------------------------------
 const AnoboyAnime = {
   baseUrl: "https://anoboy.be",
+  allowedHosts: ["anoboy.be"],
 
   parseCards(html) {
     const mainMatch = /<main[^>]*>([\s\S]*?)<\/main>/i.exec(html || "");
@@ -4231,8 +3333,16 @@ const AnoboyAnime = {
   },
 
   async getDetail(slug) {
-    const cleanSlug = (slug || "").replace(/^anoboy:/i, "").replace(/^\/+|\/+$/g, "");
-    const url = cleanSlug.startsWith("http") ? cleanSlug : `${this.baseUrl}/anime/${cleanSlug}/`;
+    const rawTarget = stripNonHttpProviderPrefix(slug, "anoboy");
+    let url;
+    let cleanSlug;
+    if (/^https?:\/\//i.test(rawTarget)) {
+      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      cleanSlug = parseSlug(url);
+    } else {
+      cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
+      url = `${this.baseUrl}/anime/${encodeURIComponent(cleanSlug)}/`;
+    }
     const html = await fetchHtml(url, undefined, 7000);
     const main = /<main[^>]*>([\s\S]*?)<\/main>/i.exec(html)?.[1] || html;
 
@@ -4275,10 +3385,10 @@ const AnoboyAnime = {
   },
 
   async getEpisodeStreams(slugOrUrl) {
-    const cleanTarget = String(slugOrUrl || "").replace(/^anoboy:/i, "").trim();
-    const url = cleanTarget.startsWith("http")
-      ? cleanTarget
-      : `${this.baseUrl}/${cleanTarget.replace(/^\/+|\/+$/g, "")}/`;
+    const cleanTarget = stripNonHttpProviderPrefix(slugOrUrl, "anoboy");
+    const url = /^https?:\/\//i.test(cleanTarget)
+      ? assertAllowedHost(cleanTarget, this.allowedHosts)
+      : `${this.baseUrl}/${encodeSlugPath(assertValidSlug(cleanTarget.replace(/^\/+|\/+$/g, ""), { allowSlash: true }))}/`;
     const html = await fetchHtml(url, undefined, 7000);
     const streams = [];
 
@@ -4312,9 +3422,6 @@ export const ANIME_PROVIDER_PRIORITY = {
   ylnime: 4,
   oploverz: 3,
   anoboy: 2,
-  animesail: 1,
-  animasu: 1,
-  sokuja: 1,
   kuramanime: 0,
   nimegami: 0,
   animeindo: 0,
@@ -4465,15 +3572,58 @@ const ACTIVE_ANIME_PROVIDERS = [
   { name: "anoboy", impl: AnoboyAnime },
 ];
 
-async function withProviderTimeout(promise, ms = 4500, fallback = []) {
+async function withProviderTimeout(taskOrPromise, ms = 4500, fallback = []) {
+  const controller = new AbortController();
+  let timer;
   try {
-    return await Promise.race([
-      promise,
-      new Promise((resolve) => setTimeout(() => resolve(fallback), ms)),
-    ]);
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("Provider timeout"));
+      }, ms);
+    });
+    const store = requestContext.getStore() || {};
+    const work =
+      typeof taskOrPromise === "function"
+        ? requestContext.run({ ...store, signal: controller.signal }, () => taskOrPromise(controller.signal))
+        : taskOrPromise;
+    return await Promise.race([work, timeoutPromise]);
   } catch {
     return fallback;
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function runProviderTask(fn, ms = 4500) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("Provider timeout"));
+      }, ms);
+    });
+    const store = requestContext.getStore() || {};
+    const value = await Promise.race([
+      requestContext.run({ ...store, signal: controller.signal }, () => fn(controller.signal)),
+      timeoutPromise,
+    ]);
+    return { ok: true, value };
+  } catch {
+    return { ok: false, value: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function handleRouteError(routeTag, err) {
+  if (err instanceof InvalidInputError || err?.status === 400) {
+    return jsonResponse({ status: "error", error: err.message }, 400);
+  }
+  console.error("[deimanga-api]", routeTag, err?.message || String(err));
+  return jsonResponse({ status: "error", message: "Upstream provider error" }, 502);
 }
 
 // ----------------------------------------------------------------------------
@@ -4491,65 +3641,71 @@ export default async function handler(req) {
     });
   }
 
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return jsonResponse(
+      { status: "error", error: "Method Not Allowed" },
+      405,
+      { Allow: "GET, HEAD, OPTIONS", "Cache-Control": "no-store" }
+    );
+  }
+
   const url = new URL(req.url);
   const path = url.pathname;
   const isRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
 
-  return requestContext.run({ pathname: path, isRefresh }, () => handleRequest(req, url, path, isRefresh));
+  const res = await requestContext.run({ pathname: path, isRefresh }, () =>
+    handleRequest(req, url, path, isRefresh)
+  );
+  if (req.method === "HEAD") {
+    return new Response(null, { status: res.status, headers: res.headers });
+  }
+  return res;
 }
 
 async function handleRequest(req, url, path, isRefresh) {
-  const page = parseInt(url.searchParams.get("page") || "1", 10);
+  const parsedPage = Number.parseInt(url.searchParams.get("page") || "1", 10);
+  const page = Math.max(1, Math.min(500, Number.isFinite(parsedPage) ? parsedPage : 1));
 
   // Health / Root
   if (path === "/" || path === "/health") {
     return jsonResponse({
-      name: "DeiManga REST API (Manga & Anime)",
+      name: "DeiManga Anime REST API",
       platform: "Vercel Edge (Singapore)",
       status: "operational",
       uptime: "healthy",
-      manga_providers: ["komikindo", "bacakomik", "komiku"],
       anime_providers: [
         "otakudesu",
         "samehadaku",
         "ylnime",
         "oploverz",
         "anoboy",
-        "animesail",
-        "animasu",
-        "sokuja",
         "kuramanime",
         "nimegami",
         "animeindo",
       ],
       endpoints: [
-        "/api/:provider/search?q=:query",
-        "/api/:provider/latest?page=:page",
-        "/api/:provider/manhwa?page=:page",
-        "/api/:provider/manhua?page=:page",
-        "/api/:provider/genres",
-        "/api/:provider/genres/:genre?page=:page",
-        "/api/:provider/manga/:slug",
-        "/api/:provider/chapters/:slug",
-        "/api/:provider/chapter/:chapterSlug",
+        "/health",
         "/api/anime/search?q=:query",
+        "/api/anime/all/search?q=:query",
         "/api/anime/feed",
-        "/api/anime/catalog?page=:page",
+        "/api/anime/all/feed",
+        "/api/anime/catalog?page=:page&provider=:provider&status=:status&format=:format&genre=:genre",
+        "/api/anime/all/catalog?page=:page",
         "/api/anime/schedule",
-        "/api/anime/:provider/search?q=:query",
+        "/api/anime/:provider/search?q=:query&page=:page",
         "/api/anime/:provider/latest?page=:page",
-        "/api/anime/:provider/catalog?page=:page",
+        "/api/anime/:provider/catalog?page=:page&status=:status&format=:format&genre=:genre",
         "/api/anime/:provider/detail/:slug",
         "/api/anime/:provider/episode/:slug",
+        "/api/anime/:provider/episode?url=:providerEpisodeUrl",
         "/api/anime/:provider/feed",
-        "/:provider/* (Raw Proxy)",
       ],
       timestamp: new Date().toISOString(),
     });
   }
 
   // ==========================================================================
-  // ANIME API ROUTES (/api/anime/:provider/...)
+  // ANIME API ROUTES (/api/anime/...)
   // ==========================================================================
   if (path.startsWith("/api/anime/")) {
     const getAnimeProvider = (name) => {
@@ -4559,9 +3715,6 @@ async function handleRequest(req, url, path, isRefresh) {
         case "ylnime": return YlnimeAnime;
         case "oploverz": return OploverzAnime;
         case "anoboy": return AnoboyAnime;
-        case "animesail": return AnimeSailAnime;
-        case "animasu": return AnimasuAnime;
-        case "sokuja": return SokujaAnime;
         case "animeindo": return AnimeIndoAnime;
         case "kuramanime": return KuramanimeAnime;
         case "nimegami": return NimegamiAnime;
@@ -4581,16 +3734,20 @@ async function handleRequest(req, url, path, isRefresh) {
         { name: "ylnime", impl: YlnimeAnime },
         { name: "oploverz", impl: OploverzAnime },
       ];
-      const settled = await Promise.allSettled(
+      const settled = await Promise.all(
         feedProviders.map((p) =>
-          withProviderTimeout(p.impl.getLatest(1), 4500, []).then((arr) =>
-            (arr || []).map((item) => ({ ...item, provider: item.provider || p.name }))
-          )
+          runProviderTask(async () => {
+            const arr = await p.impl.getLatest(1);
+            return (arr || []).map((item) => ({ ...item, provider: item.provider || p.name }));
+          }, 4500)
         )
       );
+      if (!settled.some((r) => r.ok)) {
+        return jsonResponse({ status: "error", message: "Upstream provider error" }, 502);
+      }
       const rawLatest = [];
       for (const r of settled) {
-        if (r.status === "fulfilled" && Array.isArray(r.value)) {
+        if (r.ok && Array.isArray(r.value)) {
           rawLatest.push(...r.value);
         }
       }
@@ -4610,169 +3767,179 @@ async function handleRequest(req, url, path, isRefresh) {
     // A1. Anime Latest -> /api/anime/:provider/latest?page=1
     const animeLatestMatch = /^\/api\/anime\/([^\/]+)\/latest$/i.exec(path);
     if (animeLatestMatch) {
-      const providerName = animeLatestMatch[1];
-      const provider = getAnimeProvider(providerName);
+      const providerKey = animeLatestMatch[1].toLowerCase();
+      const provider = getAnimeProvider(providerKey);
       if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-      const cacheKey = `anime:latest:${providerName}:${page}`;
+      const cacheKey = `anime:latest:${providerKey}:${page}`;
       const cached = getCached(cacheKey);
-      if (cached) return jsonResponse(cached);
+      if (cached && !isRefresh) return jsonResponse(cached);
 
       try {
         const items = await provider.getLatest(page);
-        const result = { status: "success", provider: providerName, page, total: items.length, items };
-        setCached(cacheKey, result, 300);
+        const result = { status: "success", provider: providerKey, page, total: items.length, items };
+        if (items.length > 0) setCached(cacheKey, result, 300);
         return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError(`latest:${providerKey}`, err);
       }
     }
 
     // A2. Anime Feed -> /api/anime/:provider/feed
     const animeFeedMatch = /^\/api\/anime\/([^\/]+)\/feed$/i.exec(path);
     if (animeFeedMatch) {
-      const providerName = animeFeedMatch[1];
-      const provider = getAnimeProvider(providerName);
+      const providerKey = animeFeedMatch[1].toLowerCase();
+      const provider = getAnimeProvider(providerKey);
       if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-      const cacheKey = `anime:feed:${providerName}`;
+      const cacheKey = `anime:feed:${providerKey}`;
       const cached = getCached(cacheKey);
-      if (cached) return jsonResponse(cached);
+      if (cached && !isRefresh) return jsonResponse(cached);
 
       try {
         const feed = await provider.getFeed();
-        const result = { status: "success", provider: providerName, ...feed };
-        setCached(cacheKey, result, 300);
+        const result = { status: "success", provider: providerKey, ...feed };
+        if (!isEmptyScrapedPayload(result)) setCached(cacheKey, result, 300);
         return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError(`feed:${providerKey}`, err);
       }
     }
 
     // A-Catalog. Anime Catalog -> /api/anime/:provider/catalog?page=1&status=...&format=...&genre=...
     const animeCatalogMatch = /^\/api\/anime\/([^\/]+)\/catalog$/i.exec(path);
     if (animeCatalogMatch) {
-      const providerName = animeCatalogMatch[1];
-      const provider = getAnimeProvider(providerName);
+      const providerKey = animeCatalogMatch[1].toLowerCase();
+      const provider = getAnimeProvider(providerKey);
       if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-      const status = url.searchParams.get("status") || undefined;
-      const format = url.searchParams.get("format") || undefined;
-      const genre = url.searchParams.get("genre") || undefined;
-      const cacheKey = `anime:catalog:${providerName}:${page}:${status || "all"}:${format || "all"}:${genre || "all"}`;
-      const cached = getCached(cacheKey);
-      if (cached) return jsonResponse(cached);
-
       try {
+        const status = assertValidQueryParam(url.searchParams.get("status"), "status");
+        const format = assertValidQueryParam(url.searchParams.get("format"), "format");
+        const genre = assertValidQueryParam(url.searchParams.get("genre"), "genre");
+        const cacheKey = `anime:catalog:${providerKey}:${page}:${status || "all"}:${format || "all"}:${genre || "all"}`;
+        const cached = getCached(cacheKey);
+        if (cached && !isRefresh) return jsonResponse(cached);
+
         const items = typeof provider.getCatalog === "function"
           ? await provider.getCatalog(page, { status, format, genre })
           : await provider.getLatest(page);
 
         const result = {
           status: "success",
-          provider: providerName,
+          provider: providerKey,
           page,
           total: items.length,
           hasMore: items.length >= 15,
           items,
         };
-        setCached(cacheKey, result, 300);
+        if (items.length > 0) setCached(cacheKey, result, 300);
         return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError(`catalog:${providerKey}`, err);
       }
     }
 
-    // A-MultiCatalog. Multi-Provider or Default Anime Catalog -> /api/anime/catalog
+    // A-MultiCatalog. Multi-Provider or Single-Provider Anime Catalog -> /api/anime/catalog
     if (path === "/api/anime/catalog" || path === "/api/anime/all/catalog") {
-      const providerParam = url.searchParams.get("provider");
-      const status = url.searchParams.get("status") || undefined;
-      const format = url.searchParams.get("format") || undefined;
-      const genre = url.searchParams.get("genre") || undefined;
+      try {
+        const providerParam = url.searchParams.get("provider");
+        const status = assertValidQueryParam(url.searchParams.get("status"), "status");
+        const format = assertValidQueryParam(url.searchParams.get("format"), "format");
+        const genre = assertValidQueryParam(url.searchParams.get("genre"), "genre");
 
-      if (providerParam && providerParam !== "all") {
-        const provider = getAnimeProvider(providerParam) || OtakudesuAnime;
-        const cacheKey = `anime:catalog:single:${providerParam}:${page}:${status || "all"}:${format || "all"}:${genre || "all"}`;
-        const cached = getCached(cacheKey);
-        if (cached && !isRefresh) return jsonResponse(cached);
+        if (providerParam && providerParam.toLowerCase() !== "all") {
+          const providerKey = providerParam.toLowerCase();
+          const provider = getAnimeProvider(providerKey);
+          if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-        try {
+          const cacheKey = `anime:catalog:single:${providerKey}:${page}:${status || "all"}:${format || "all"}:${genre || "all"}`;
+          const cached = getCached(cacheKey);
+          if (cached && !isRefresh) return jsonResponse(cached);
+
           const items = typeof provider.getCatalog === "function"
             ? await provider.getCatalog(page, { status, format, genre })
             : await provider.getLatest(page);
 
           const result = {
             status: "success",
-            provider: providerParam,
+            provider: providerKey,
             page,
             total: items.length,
             hasMore: items.length >= 15,
             items,
           };
-          setCached(cacheKey, result, 300);
+          if (items.length > 0) setCached(cacheKey, result, 300);
           return jsonResponse(result);
-        } catch (err) {
-          return jsonResponse({ status: "error", message: err.message }, 502);
         }
-      }
 
-      const cacheKey = `anime:catalog:multi:v3:${page}:${status || "all"}:${format || "all"}:${genre || "all"}`;
-      const cached = getCached(cacheKey);
-      if (cached && !isRefresh) return jsonResponse(cached);
+        const cacheKey = `anime:catalog:multi:v3:${page}:${status || "all"}:${format || "all"}:${genre || "all"}`;
+        const cached = getCached(cacheKey);
+        if (cached && !isRefresh) return jsonResponse(cached);
 
-      const catalogProviders = [
-        { name: "otakudesu", impl: OtakudesuAnime },
-        { name: "samehadaku", impl: SamehadakuAnime },
-        { name: "ylnime", impl: YlnimeAnime },
-        { name: "oploverz", impl: OploverzAnime },
-      ];
-      const settled = await Promise.allSettled(
-        catalogProviders.map((p) => {
-          const fn = typeof p.impl.getCatalog === "function"
-            ? p.impl.getCatalog(page, { status, format, genre })
-            : p.impl.getLatest(page);
-          return withProviderTimeout(fn, 4500, []).then((arr) =>
-            (arr || []).map((item) => ({ ...item, provider: item.provider || p.name }))
-          );
-        })
-      );
-      const rawItems = [];
-      for (const r of settled) {
-        if (r.status === "fulfilled" && Array.isArray(r.value)) {
-          rawItems.push(...r.value);
+        const catalogProviders = [
+          { name: "otakudesu", impl: OtakudesuAnime },
+          { name: "samehadaku", impl: SamehadakuAnime },
+          { name: "ylnime", impl: YlnimeAnime },
+          { name: "oploverz", impl: OploverzAnime },
+        ];
+        const settled = await Promise.all(
+          catalogProviders.map((p) =>
+            runProviderTask(async () => {
+              const arr = typeof p.impl.getCatalog === "function"
+                ? await p.impl.getCatalog(page, { status, format, genre })
+                : await p.impl.getLatest(page);
+              return (arr || []).map((item) => ({ ...item, provider: item.provider || p.name }));
+            }, 4500)
+          )
+        );
+        if (!settled.some((r) => r.ok)) {
+          return jsonResponse({ status: "error", message: "Upstream provider error" }, 502);
         }
+        const rawItems = [];
+        for (const r of settled) {
+          if (r.ok && Array.isArray(r.value)) {
+            rawItems.push(...r.value);
+          }
+        }
+        const merged = mergeAnimeItems(rawItems);
+        const result = {
+          status: "success",
+          provider: "all",
+          page,
+          total: merged.length,
+          hasMore: merged.length >= 15,
+          items: merged,
+        };
+        if (merged.length > 0) setCached(cacheKey, result, 300);
+        return jsonResponse(result);
+      } catch (err) {
+        return handleRouteError("catalog:multi", err);
       }
-      const merged = mergeAnimeItems(rawItems);
-      const result = {
-        status: "success",
-        provider: "all",
-        page,
-        total: merged.length,
-        hasMore: merged.length >= 15,
-        items: merged,
-      };
-      if (merged.length > 0) setCached(cacheKey, result, 300);
-      return jsonResponse(result);
     }
 
     // A0. Multi-Provider Anime Search -> /api/anime/search?q=... or /api/anime/all/search?q=...
     if (path === "/api/anime/search" || path === "/api/anime/all/search") {
       const q = (url.searchParams.get("q") || "").trim();
       if (!q) return jsonResponse({ status: "success", items: [], total: 0 });
-      const cacheKey = `anime:search:multi:v2:${q.toLowerCase()}`;
+      const cacheKey = `anime:search:multi:v2:${q.toLowerCase()}:p${page}`;
       const cached = getCached(cacheKey);
       if (cached && !isRefresh) return jsonResponse(cached);
 
-      const results = await Promise.allSettled(
+      const results = await Promise.all(
         ACTIVE_ANIME_PROVIDERS.map((p) =>
-          withProviderTimeout(p.impl.search(q, 1), 4500, []).then((arr) =>
-            (arr || []).map((item) => ({ ...item, provider: item.provider || p.name }))
-          )
+          runProviderTask(async () => {
+            const arr = await p.impl.search(q, page);
+            return (arr || []).map((item) => ({ ...item, provider: item.provider || p.name }));
+          }, 4500)
         )
       );
+      if (!results.some((r) => r.ok)) {
+        return jsonResponse({ status: "error", message: "Upstream provider error" }, 502);
+      }
       const rawCombined = [];
       for (const r of results) {
-        if (r.status === "fulfilled" && Array.isArray(r.value)) {
+        if (r.ok && Array.isArray(r.value)) {
           rawCombined.push(...r.value);
         }
       }
@@ -4780,6 +3947,7 @@ async function handleRequest(req, url, path, isRefresh) {
       const payload = {
         status: "success",
         providers: ACTIVE_ANIME_PROVIDERS.map((p) => p.name),
+        page,
         total: merged.length,
         items: merged,
       };
@@ -4787,84 +3955,112 @@ async function handleRequest(req, url, path, isRefresh) {
       return jsonResponse(payload);
     }
 
-    // A3. Anime Search -> /api/anime/:provider/search?q=...
+    // A3. Anime Search -> /api/anime/:provider/search?q=...&page=1
     const animeSearchMatch = /^\/api\/anime\/([^\/]+)\/search$/i.exec(path);
     if (animeSearchMatch) {
-      const providerName = animeSearchMatch[1];
-      const provider = getAnimeProvider(providerName);
+      const providerKey = animeSearchMatch[1].toLowerCase();
+      const provider = getAnimeProvider(providerKey);
       if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-      const q = url.searchParams.get("q") || "";
+      const q = (url.searchParams.get("q") || "").trim();
       if (!q) return jsonResponse({ items: [], total: 0 });
 
-      const cacheKey = `anime:search:${providerName}:${q.toLowerCase()}`;
+      const cacheKey = `anime:search:${providerKey}:${q.toLowerCase()}:p${page}`;
       const cached = getCached(cacheKey);
-      if (cached) return jsonResponse(cached);
+      if (cached && !isRefresh) return jsonResponse(cached);
 
       try {
         const items = await provider.search(q, page);
-        const result = { status: "success", provider: providerName, total: items.length, items };
-        setCached(cacheKey, result, 600);
+        const result = { status: "success", provider: providerKey, page, total: items.length, items };
+        if (items.length > 0) setCached(cacheKey, result, 600);
         return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError(`search:${providerKey}`, err);
       }
     }
 
     // A4. Anime Detail -> /api/anime/:provider/detail/:slug
     const animeDetailMatch = /^\/api\/anime\/([^\/]+)\/detail\/?(.*)$/i.exec(path);
     if (animeDetailMatch) {
-      const providerName = animeDetailMatch[1];
-      let slug = animeDetailMatch[2] ? decodeURIComponent(animeDetailMatch[2]) : "";
-      if (slug.toLowerCase().startsWith(`${providerName.toLowerCase()}:`)) {
-        slug = slug.slice(providerName.length + 1);
-      }
-      slug = slug.replace(/^[a-z0-9_-]+:/i, "").replace(/^\/+|\/+$/g, "");
-      const provider = getAnimeProvider(providerName);
+      const providerKey = animeDetailMatch[1].toLowerCase();
+      const provider = getAnimeProvider(providerKey);
       if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-      const cacheKey = `anime:detail:${providerName}:${slug}`;
-      const cached = getCached(cacheKey);
-      if (cached && !isRefresh) return jsonResponse(cached);
+      let slug = "";
+      try {
+        slug = animeDetailMatch[2] ? decodeURIComponent(animeDetailMatch[2]) : "";
+      } catch {
+        return jsonResponse({ error: "Invalid URL encoding" }, 400);
+      }
+      slug = stripNonHttpProviderPrefix(slug, providerKey);
+      if (!slug) return jsonResponse({ error: "Missing anime slug" }, 400);
 
       try {
+        if (/^https?:\/\//i.test(slug)) {
+          slug = assertAllowedHost(slug, provider.allowedHosts);
+        } else {
+          slug = assertValidSlug(slug.replace(/^\/+|\/+$/g, ""), {
+            allowSlash: providerKey === "kuramanime",
+          });
+        }
+
+        const cacheKey = `anime:detail:${providerKey}:${slug}`;
+        const cached = getCached(cacheKey);
+        if (cached && !isRefresh) return jsonResponse(cached);
+
         const data = await provider.getDetail(slug);
-        const result = { status: "success", provider: providerName, data };
-        if (data && data.episodes && data.episodes.length > 0) {
+        const result = { status: "success", provider: providerKey, data };
+        if (data && Array.isArray(data.episodes) && data.episodes.length > 0) {
           setCached(cacheKey, result, 1800);
         }
         return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError(`detail:${providerKey}`, err);
       }
     }
 
     // A5. Anime Episode Streams -> /api/anime/:provider/episode/:slug (or ?url=...)
     const animeEpisodeMatch = /^\/api\/anime\/([^\/]+)\/episode\/?(.*)$/i.exec(path);
     if (animeEpisodeMatch) {
-      const providerName = animeEpisodeMatch[1];
-      let slug = animeEpisodeMatch[2] ? decodeURIComponent(animeEpisodeMatch[2]) : "";
-      const targetUrl = url.searchParams.get("url") || "";
-      const episodeTarget = targetUrl || slug;
-      if (!episodeTarget) return jsonResponse({ error: "Missing episode slug or url" }, 400);
-
-      const provider = getAnimeProvider(providerName);
+      const providerKey = animeEpisodeMatch[1].toLowerCase();
+      const provider = getAnimeProvider(providerKey);
       if (!provider) return jsonResponse({ error: "Invalid anime provider" }, 400);
 
-      const cacheKey = `anime:episode:${providerName}:${episodeTarget}`;
-      const isRefresh = url.searchParams.get("refresh") === "1";
-      if (!isRefresh) {
-        const cached = getCached(cacheKey);
-        if (cached && Array.isArray(cached.streams) && cached.streams.length > 0) {
-          return jsonResponse(cached);
-        }
+      let slug = "";
+      try {
+        slug = animeEpisodeMatch[2] ? decodeURIComponent(animeEpisodeMatch[2]) : "";
+      } catch {
+        return jsonResponse({ error: "Invalid URL encoding" }, 400);
       }
+      const targetUrl = (url.searchParams.get("url") || "").trim();
+      const rawEpisodeTarget = targetUrl || slug;
+      if (!rawEpisodeTarget) return jsonResponse({ error: "Missing episode slug or url" }, 400);
 
       try {
+        let episodeTarget = rawEpisodeTarget;
+        if (targetUrl) {
+          episodeTarget = assertAllowedHost(targetUrl, provider.allowedHosts);
+        } else if (/^https?:\/\//i.test(stripNonHttpProviderPrefix(slug, providerKey))) {
+          episodeTarget = assertAllowedHost(stripNonHttpProviderPrefix(slug, providerKey), provider.allowedHosts);
+        } else {
+          assertValidSlug(slug, {
+            allowSlash: true,
+            allowQuery: providerKey === "ylnime" || providerKey === "nimegami",
+          });
+        }
+
+        const cacheKey = `anime:episode:${providerKey}:${episodeTarget}`;
+        if (!isRefresh) {
+          const cached = getCached(cacheKey);
+          if (cached && Array.isArray(cached.streams) && cached.streams.length > 0) {
+            return jsonResponse(cached);
+          }
+        }
+
         const streams = await provider.getEpisodeStreams(episodeTarget);
         const result = {
           status: "success",
-          provider: providerName,
+          provider: providerKey,
           episode: episodeTarget,
           total: streams.length,
           streams,
@@ -4874,19 +4070,16 @@ async function handleRequest(req, url, path, isRefresh) {
         }
         return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError(`episode:${providerKey}`, err);
       }
     }
 
     // A6. Anime Schedule -> /api/anime/schedule
     if (path === "/api/anime/schedule") {
       const cacheKey = "anime:schedule:v7";
-      const isRefresh = url.searchParams.get("refresh") === "1";
       const cached = getCached(cacheKey);
       if (cached && !isRefresh) {
-        return jsonResponse(cached, 200, {
-          "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=86400",
-        });
+        return jsonResponse(cached);
       }
 
       const schedule = {
@@ -4909,10 +4102,14 @@ async function handleRequest(req, url, path, isRefresh) {
           fetchHtml("https://otakudesu.blog/ongoing-anime/page/5/"),
         ]);
 
+        const fulfilledPages = pages.filter((p) => p.status === "fulfilled" && p.value);
+        if (fulfilledPages.length === 0) {
+          return jsonResponse({ status: "error", message: "Upstream provider error" }, 502);
+        }
+
         const seenSourceIds = new Set();
 
-        for (const p of pages) {
-          if (p.status !== "fulfilled" || !p.value) continue;
+        for (const p of fulfilledPages) {
           const html = p.value;
           const venzStart = html.indexOf('class="venz"');
           if (venzStart === -1) continue;
@@ -4986,250 +4183,14 @@ async function handleRequest(req, url, path, isRefresh) {
           schedule,
         };
 
-        setCached(cacheKey, result, 1800);
-        return jsonResponse(result, 200, {
-          "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=86400",
-        });
+        if (total > 0) setCached(cacheKey, result, 1800);
+        return jsonResponse(result);
       } catch (err) {
-        return jsonResponse({ status: "error", message: err.message }, 502);
+        return handleRouteError("schedule", err);
       }
     }
 
     return jsonResponse({ error: "Anime endpoint not found" }, 404);
-  }
-
-  // ==========================================================================
-  // MANGA API ROUTES (/api/:provider/...)
-  // ==========================================================================
-  const getProvider = (name) => {
-    switch (name?.toLowerCase()) {
-      case "komikindo": return KomikIndo;
-      case "bacakomik": return BacaKomik;
-      case "komiku": return Komiku;
-      default: return null;
-    }
-  };
-
-  // 1. Search -> /api/:provider/search?q=...
-  const searchMatch = /^\/api\/([^\/]+)\/search$/i.exec(path);
-  if (searchMatch) {
-    const providerName = searchMatch[1];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const q = url.searchParams.get("q") || "";
-    if (!q) return jsonResponse({ items: [], total: 0 });
-
-    const cacheKey = `search:${providerName}:${q.toLowerCase()}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const items = await provider.search(q);
-      const result = { status: "success", provider: providerName, total: items.length, items };
-      setCached(cacheKey, result, 600);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 2. Latest Updates -> /api/:provider/latest?page=1
-  const latestMatch = /^\/api\/([^\/]+)\/latest$/i.exec(path);
-  if (latestMatch) {
-    const providerName = latestMatch[1];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `latest:${providerName}:${page}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const items = await provider.getLatest(page);
-      const result = { status: "success", provider: providerName, page, total: items.length, items };
-      setCached(cacheKey, result, 300); // 5 mins cache
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 3. Manhwa List -> /api/:provider/manhwa?page=1
-  const manhwaMatch = /^\/api\/([^\/]+)\/manhwa$/i.exec(path);
-  if (manhwaMatch) {
-    const providerName = manhwaMatch[1];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `manhwa:${providerName}:${page}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const items = await provider.getManhwa(page);
-      const result = { status: "success", provider: providerName, page, total: items.length, items };
-      setCached(cacheKey, result, 600);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 4. Manhua List -> /api/:provider/manhua?page=1
-  const manhuaMatch = /^\/api\/([^\/]+)\/manhua$/i.exec(path);
-  if (manhuaMatch) {
-    const providerName = manhuaMatch[1];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `manhua:${providerName}:${page}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const items = await provider.getManhua(page);
-      const result = { status: "success", provider: providerName, page, total: items.length, items };
-      setCached(cacheKey, result, 600);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 5. Genres List -> /api/:provider/genres
-  const genresListMatch = /^\/api\/([^\/]+)\/genres$/i.exec(path);
-  if (genresListMatch) {
-    return jsonResponse({ status: "success", total: GENRES_LIST.length, genres: GENRES_LIST });
-  }
-
-  // 6. Filter by Genre -> /api/:provider/genres/:genre?page=1
-  const genreFilterMatch = /^\/api\/([^\/]+)\/genres\/([^\/]+)$/i.exec(path);
-  if (genreFilterMatch) {
-    const providerName = genreFilterMatch[1];
-    const genre = genreFilterMatch[2];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `genre:${providerName}:${genre}:${page}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const items = await provider.getByGenre(genre, page);
-      const result = { status: "success", provider: providerName, genre, page, total: items.length, items };
-      setCached(cacheKey, result, 600);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 7. Manga Detail -> /api/:provider/manga/:slug
-  const mangaMatch = /^\/api\/([^\/]+)\/manga\/([^\/]+)$/i.exec(path);
-  if (mangaMatch) {
-    const providerName = mangaMatch[1];
-    const slug = mangaMatch[2];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `manga:${providerName}:${slug}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const data = await provider.getDetail(slug);
-      const result = { status: "success", provider: providerName, data };
-      setCached(cacheKey, result, 1800);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 8. Chapters -> /api/:provider/chapters/:slug
-  const chaptersMatch = /^\/api\/([^\/]+)\/chapters\/([^\/]+)$/i.exec(path);
-  if (chaptersMatch) {
-    const providerName = chaptersMatch[1];
-    const slug = chaptersMatch[2];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `chapters:${providerName}:${slug}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const chapters = await provider.getChapters(slug);
-      const result = { status: "success", provider: providerName, total: chapters.length, chapters };
-      setCached(cacheKey, result, 900);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 9. Reader Pages -> /api/:provider/chapter/:chapterSlug
-  const pageMatch = /^\/api\/([^\/]+)\/chapter\/([^\/]+)$/i.exec(path);
-  if (pageMatch) {
-    const providerName = pageMatch[1];
-    const chapterSlug = pageMatch[2];
-    const provider = getProvider(providerName);
-    if (!provider) return jsonResponse({ error: "Invalid provider" }, 400);
-
-    const cacheKey = `pages:${providerName}:${chapterSlug}`;
-    const cached = getCached(cacheKey);
-    if (cached) return jsonResponse(cached);
-
-    try {
-      const pages = await provider.getChapterPages(chapterSlug);
-      const result = {
-        status: "success",
-        provider: providerName,
-        chapter: chapterSlug,
-        pageCount: pages.length,
-        pages,
-      };
-      setCached(cacheKey, result, 86400);
-      return jsonResponse(result);
-    } catch (err) {
-      return jsonResponse({ status: "error", message: err.message }, 502);
-    }
-  }
-
-  // 10. Raw Proxy Fallback (Kompatibel dengan Render env)
-  let targetOrigin = "";
-  let cleanPath = path;
-
-  if (path.startsWith("/komikindo")) {
-    targetOrigin = "https://komikindo.ch";
-    cleanPath = path.replace(/^\/komikindo/, "");
-  } else if (path.startsWith("/bacakomik")) {
-    targetOrigin = "https://bacakomik.my";
-    cleanPath = path.replace(/^\/bacakomik/, "");
-  } else if (path.startsWith("/komiku")) {
-    targetOrigin = "https://komiku.org";
-    cleanPath = path.replace(/^\/komiku/, "");
-  }
-
-  if (targetOrigin) {
-    const targetUrl = `${targetOrigin}${cleanPath}${url.search}`;
-    try {
-      const upstream = await fetch(targetUrl, {
-        method: req.method,
-        headers: BROWSER_HEADERS,
-      });
-      const body = await upstream.text();
-      return new Response(body, {
-        status: upstream.status,
-        headers: {
-          "Content-Type": upstream.headers.get("content-type") || "text/html; charset=UTF-8",
-          "Access-Control-Allow-Origin": "*",
-        },
-      });
-    } catch (err) {
-      return new Response(err.message, { status: 502 });
-    }
   }
 
   return jsonResponse({ error: "Endpoint not found" }, 404);
