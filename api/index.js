@@ -203,6 +203,45 @@ const BROWSER_HEADERS = {
   "Priority": "u=0, i",
 };
 
+function cleanAnimeMetaValue(raw) {
+  if (!raw || typeof raw !== "string") return undefined;
+  const cleaned = decodeHtmlEntities(raw.replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .replace(/^[:\-\s]+/, "")
+    .replace(/[\s,;|/]+$/, "")
+    .trim();
+  if (!cleaned || /^(?:\?|-+|n\/a|unknown|none|tidak diketahui|belum diketahui)$/i.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+function extractAnimeSpeField(html, labels) {
+  if (!html || !Array.isArray(labels) || labels.length === 0) return undefined;
+  const escaped = labels.map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  // Matches `<span ...><b>Studio:</b> <a ...>MAPPA</a></span>` or `<b>Studio</b>: Toei Animation</span>`
+  const spanRe = new RegExp(
+    `<(?:b|strong)[^>]*>\\s*(?:${escaped})\\s*:?\\s*<\\/(?:b|strong)>\\s*:?([\\s\\S]*?)(?:<\\/(?:span|p|li|div|td)>|$)`,
+    "i"
+  );
+  const m = spanRe.exec(html);
+  return m ? cleanAnimeMetaValue(m[1]) : undefined;
+}
+
+function normalizeAnimeFormat(rawType, title) {
+  const cleaned = cleanAnimeMetaValue(rawType);
+  if (cleaned) {
+    if (/movie|film/i.test(cleaned)) return "Movie";
+    if (/ova/i.test(cleaned)) return "OVA";
+    if (/ona/i.test(cleaned)) return "ONA";
+    if (/special/i.test(cleaned)) return "Special";
+    if (/tv/i.test(cleaned)) return "TV";
+  }
+  if (title && /\b(?:movie|gekijouban)\b/i.test(title)) return "Movie";
+  if (title && /\bova\b/i.test(title)) return "OVA";
+  return "TV";
+}
+
 function buildHtmlCacheKey(url, customHeaders) {
   if (!customHeaders || typeof customHeaders !== "object") {
     return `${url}|`;
@@ -625,7 +664,17 @@ const SamehadakuAnime = {
     const ratingMatch =
       /itemprop=['"]ratingValue['"][^>]*>\s*([0-9.]+)/i.exec(html) ||
       /Score\s*:\s*([0-9.]+)|Rating\s*:\s*([0-9.]+)/i.exec(html);
-    const yearMatch = /\b(19\d\d|20\d\d)\b/.exec(html);
+    const speBlock = /<div[^>]+class=['"][^'"]*spe[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i.exec(html)?.[1] || html;
+    const studio = extractAnimeSpeField(speBlock, ["Studio", "Studios"]);
+    const producer = extractAnimeSpeField(speBlock, ["Produser", "Producers", "Producer"]);
+    const duration = extractAnimeSpeField(speBlock, ["Duration", "Durasi"]);
+    const season = extractAnimeSpeField(speBlock, ["Season", "Musim"]);
+    const rawType = extractAnimeSpeField(speBlock, ["Type", "Tipe"]);
+    const releasedStr = extractAnimeSpeField(speBlock, ["Released", "Tanggal Rilis", "Rilis", "Aired"]);
+    const yearMatch =
+      /\b(19\d\d|20\d\d)\b/.exec(releasedStr || "") ||
+      /\b(19\d\d|20\d\d)\b/.exec(season || "") ||
+      /\b(19\d\d|20\d\d)\b/.exec(html);
 
     // Genres - Scope extraction to details before sidebar/aside/footer
     const genres = [];
@@ -702,16 +751,21 @@ const SamehadakuAnime = {
 
     episodes.sort((a, b) => (a.episodeNumber || 0) - (b.episodeNumber || 0));
 
+    const resolvedTitle = titleMatch ? cleanAnimeTitle(decodeHtmlEntities(titleMatch[1])) : parseSlug(slug);
     return {
       sourceId: parseSlug(slug),
       provider: "samehadaku",
-      title: titleMatch ? cleanAnimeTitle(decodeHtmlEntities(titleMatch[1])) : parseSlug(slug),
+      title: resolvedTitle,
       synopsis: synopsisText,
       coverImage: resolvedCover,
       status: /ongoing/i.test(html) ? "Ongoing" : "Completed",
-      type: "TV",
+      type: normalizeAnimeFormat(rawType, resolvedTitle),
       rating: ratingMatch ? parseFloat(ratingMatch[1] || ratingMatch[2]) : undefined,
       releaseYear: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
+      studio,
+      producer,
+      duration,
+      season,
       genres,
       episodes,
     };
@@ -952,6 +1006,13 @@ const OtakudesuAnime = {
     const totalEpMatch = /<b>Total Episode<\/b>:\s*(\d+)/i.exec(html);
     const totalEpisodes = totalEpMatch ? parseInt(totalEpMatch[1], 10) : undefined;
     const ratingMatch = /<b>Skor<\/b>:\s*([0-9.]+)/i.exec(html) || /<b>Rating<\/b>:\s*([0-9.]+)/i.exec(html);
+    const infoBlock = /<div[^>]+class=['"]infozingle['"][^>]*>([\s\S]*?)<\/div>/i.exec(html)?.[1] || html;
+    const studio = extractAnimeSpeField(infoBlock, ["Studio", "Studios"]);
+    const producer = extractAnimeSpeField(infoBlock, ["Produser", "Producers", "Producer"]);
+    const duration = extractAnimeSpeField(infoBlock, ["Durasi", "Duration"]);
+    const rawType = extractAnimeSpeField(infoBlock, ["Tipe", "Type"]);
+    const releaseDateText = extractAnimeSpeField(infoBlock, ["Tanggal Rilis", "Released", "Rilis"]);
+    const yearMatch = /\b(19\d\d|20\d\d)\b/.exec(releaseDateText || "");
     const imgMatch = /<div class=['"]fotoanime['"][^>]*>[\s\S]*?<img[^>]+src=['"]([^'"]+)['"]/i.exec(html);
     const synopsisMatch = /<div class=['"]sinopc['"][^>]*>([\s\S]*?)<\/div>/i.exec(html);
 
@@ -1057,17 +1118,22 @@ const OtakudesuAnime = {
       status = "Completed";
     }
 
+    const resolvedTitle = titleMatch ? cleanAnimeTitle(titleMatch[1]) : slug;
     return {
       sourceId: slug,
       provider: "otakudesu",
-      title: titleMatch ? cleanAnimeTitle(titleMatch[1]) : slug,
+      title: resolvedTitle,
       japaneseTitle: japMatch ? japMatch[1].trim() : undefined,
       synopsis: synopsisMatch ? synopsisMatch[1].replace(/<[^>]+>/g, "").trim() : undefined,
       coverImage: sanitizeCover(imgMatch?.[1]),
       status,
       totalEpisodes,
-      type: "TV",
+      type: normalizeAnimeFormat(rawType, resolvedTitle),
       rating: ratingMatch ? parseFloat(ratingMatch[1]) : undefined,
+      releaseYear: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
+      studio,
+      producer,
+      duration,
       genres,
       episodes,
     };
@@ -2959,7 +3025,15 @@ const OploverzAnime = {
     const synopsis = rawSyn && !/watch full episodes|download .* english subbed/i.test(rawSyn) ? rawSyn : undefined;
 
     const statusMatch = /<b>Status:<\/b>\s*([^<]+)/i.exec(main);
-    const yearMatch = /<b>Released:<\/b>\s*(19\d\d|20\d\d)/i.exec(main);
+    const speBlock = /<div[^>]+class=['"][^'"]*spe[^'"]*['"][^>]*>([\s\S]*?)<\/div>/i.exec(main)?.[1] || main;
+    const studio = extractAnimeSpeField(speBlock, ["Studio", "Studios"]);
+    const producer = extractAnimeSpeField(speBlock, ["Produser", "Producers", "Producer"]);
+    const duration = extractAnimeSpeField(speBlock, ["Duration", "Durasi"]);
+    const season = extractAnimeSpeField(speBlock, ["Season", "Musim"]);
+    const rawType = extractAnimeSpeField(speBlock, ["Type", "Tipe"]);
+    const yearMatch =
+      /<b>Released:<\/b>\s*(19\d\d|20\d\d)/i.exec(main) ||
+      /\b(19\d\d|20\d\d)\b/.exec(season || "");
     const ratingMatch = /<strong>Rating\s*([0-9.]+)<\/strong>/i.exec(main);
 
     const genres = [];
@@ -3006,9 +3080,13 @@ const OploverzAnime = {
       synopsis,
       coverImage: sanitizeCover(imgMatch?.[1]),
       status: statusMatch ? statusMatch[1].trim() : "Ongoing",
-      type: /movie/i.test(title) ? "Movie" : "TV",
+      type: normalizeAnimeFormat(rawType, title),
       rating: ratingMatch ? parseFloat(ratingMatch[1]) : undefined,
       releaseYear: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
+      studio,
+      producer,
+      duration,
+      season,
       genres,
       episodes,
     };
