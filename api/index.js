@@ -852,6 +852,7 @@ const OTAKUDESU_MIRROR_ALLOWED_HOSTS = [
   "desustream.me",
   "desustream.com",
   "desudrive.com",
+  "otakudesu.show",
   "otakudesu.blog",
   "otakudesu.cloud",
   "otakudesu.best",
@@ -867,8 +868,8 @@ const OTAKUDESU_MIRROR_ALLOWED_HOSTS = [
 
 // 2. Otakudesu Provider
 const OtakudesuAnime = {
-  baseUrl: "https://otakudesu.blog",
-  allowedHosts: ["otakudesu.blog", "otakudesu.cloud", "otakudesu.best"],
+  baseUrl: "https://otakudesu.show",
+  allowedHosts: ["otakudesu.show", "otakudesu.blog", "otakudesu.cloud", "otakudesu.best"],
 
   async getLatest(page = 1) {
     const url = page > 1 ? `${this.baseUrl}/ongoing-anime/page/${page}/` : `${this.baseUrl}/ongoing-anime/`;
@@ -937,7 +938,7 @@ const OtakudesuAnime = {
     let url;
     let cleanSlug;
     if (/^https?:\/\//i.test(rawTarget)) {
-      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      url = assertAllowedHost(rawTarget, this.allowedHosts).replace(/^https?:\/\/[^/]+/i, this.baseUrl);
       cleanSlug = parseSlug(url);
     } else {
       cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
@@ -956,7 +957,7 @@ const OtakudesuAnime = {
 
     // Genres
     const genres = [];
-    const genreRegex = /<a[^>]+href=['"]https:\/\/otakudesu\.blog\/genres\/[^'"]+['"][^>]*>([^<]+)<\/a>/gi;
+    const genreRegex = /<a[^>]+href=['"]https?:\/\/(?:www\.)?otakudesu\.[a-z0-9.-]+\/genres\/[^'"]+['"][^>]*>([^<]+)<\/a>/gi;
     let gMatch;
     while ((gMatch = genreRegex.exec(html)) !== null) {
       const g = gMatch[1].trim();
@@ -970,7 +971,7 @@ const OtakudesuAnime = {
     let liMatch;
     while ((liMatch = liEpRegex.exec(html)) !== null) {
       const liBlock = liMatch[1];
-      const epMatch = /<a[^>]+href=['"](https:\/\/otakudesu\.blog\/episode\/[^'"]+)['"][^>]*>([^<]+)<\/a>/i.exec(liBlock);
+      const epMatch = /<a[^>]+href=['"](https?:\/\/(?:www\.)?otakudesu\.[a-z0-9.-]+\/episode\/[^'"]+)['"][^>]*>([^<]+)<\/a>/i.exec(liBlock);
       if (!epMatch) continue;
       const epUrl = epMatch[1];
       if (seenEpUrls.has(epUrl) || /batch/i.test(epUrl) || /pembatas/i.test(epUrl) || /dalam-proses/i.test(epUrl)) continue;
@@ -1090,7 +1091,7 @@ const OtakudesuAnime = {
 
     let url;
     if (/^https?:\/\//i.test(resolvedUrl)) {
-      url = assertAllowedHost(resolvedUrl, this.allowedHosts);
+      url = assertAllowedHost(resolvedUrl, this.allowedHosts).replace(/^https?:\/\/[^/]+/i, this.baseUrl);
     } else {
       const cleanEp = assertValidSlug(resolvedUrl.replace(/^\/+|\/+$/g, ""), { allowSlash: true });
       url = cleanEp.startsWith("episode/")
@@ -2933,7 +2934,7 @@ const OploverzAnime = {
     let url;
     let cleanSlug;
     if (/^https?:\/\//i.test(rawTarget)) {
-      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      url = assertAllowedHost(rawTarget, this.allowedHosts).replace(/^https?:\/\/[^/]+/i, this.baseUrl);
       cleanSlug = parseSlug(url);
     } else {
       cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
@@ -3337,7 +3338,7 @@ const AnoboyAnime = {
     let url;
     let cleanSlug;
     if (/^https?:\/\//i.test(rawTarget)) {
-      url = assertAllowedHost(rawTarget, this.allowedHosts);
+      url = assertAllowedHost(rawTarget, this.allowedHosts).replace(/^https?:\/\/[^/]+/i, this.baseUrl);
       cleanSlug = parseSlug(url);
     } else {
       cleanSlug = assertValidSlug(rawTarget.replace(/^\/+|\/+$/g, ""));
@@ -4095,11 +4096,11 @@ async function handleRequest(req, url, path, isRefresh) {
 
       try {
         const pages = await Promise.allSettled([
-          fetchHtml("https://otakudesu.blog/ongoing-anime/"),
-          fetchHtml("https://otakudesu.blog/ongoing-anime/page/2/"),
-          fetchHtml("https://otakudesu.blog/ongoing-anime/page/3/"),
-          fetchHtml("https://otakudesu.blog/ongoing-anime/page/4/"),
-          fetchHtml("https://otakudesu.blog/ongoing-anime/page/5/"),
+          fetchHtml(`${OtakudesuAnime.baseUrl}/ongoing-anime/`),
+          fetchHtml(`${OtakudesuAnime.baseUrl}/ongoing-anime/page/2/`),
+          fetchHtml(`${OtakudesuAnime.baseUrl}/ongoing-anime/page/3/`),
+          fetchHtml(`${OtakudesuAnime.baseUrl}/ongoing-anime/page/4/`),
+          fetchHtml(`${OtakudesuAnime.baseUrl}/ongoing-anime/page/5/`),
         ]);
 
         const fulfilledPages = pages.filter((p) => p.status === "fulfilled" && p.value);

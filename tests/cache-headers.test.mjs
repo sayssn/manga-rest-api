@@ -544,3 +544,60 @@ test("health endpoint lists only active pure-anime providers and excludes dead/m
     assert.strictEqual(health.anime_providers.includes(dead), false, `health must exclude dead provider ${dead}`);
   }
 });
+
+test("Otakudesu parses episodes and genres across otakudesu.show and rotated TLDs", async (t) => {
+  const origFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    clearCaches();
+  });
+  clearCaches();
+
+  const fetchedUrls = [];
+  const mockShowHtml = `
+    <html>
+      <body>
+        <div class="fotoanime"><img src="https://otakudesu.show/wp-content/uploads/2026/10/Black-Clover-Season-2-Sub.jpg"/></div>
+        <div class="infozingle">
+          <p><b>Judul</b>: Black Clover Season 2</p>
+          <p><b>Status</b>: Ongoing</p>
+          <p><b>Skor</b>: 8.40</p>
+          <p><b>Genre</b>: <a href="https://otakudesu.show/genres/action/">Action</a>, <a href="https://otakudesu.xyz/genres/fantasy/">Fantasy</a></p>
+        </div>
+        <div class="episodelist">
+          <ul>
+            <li><span><a href="https://otakudesu.show/episode/blkclv-s2-episode-11-sub-indo/">Black Clover Season 2 Episode 11 Subtitle Indonesia</a></span><span class="zeebr">11 Desember,2026</span></li>
+            <li><span><a href="https://otakudesu.xyz/episode/blkclv-s2-episode-10-sub-indo/">Black Clover Season 2 Episode 10 Subtitle Indonesia</a></span><span class="zeebr">4 Desember,2026</span></li>
+          </ul>
+        </div>
+      </body>
+    </html>
+  `;
+
+  globalThis.fetch = async (targetUrl) => {
+    fetchedUrls.push(String(targetUrl));
+    return {
+      ok: true,
+      status: 200,
+      text: async () => mockShowHtml,
+      headers: new Headers({ "content-type": "text/html" }),
+    };
+  };
+
+  const res = await handler(new Request("https://api.example.com/api/anime/otakudesu/detail/blk-clver-s2-sub-indo"));
+  assert.strictEqual(res.status, 200);
+  const body = await res.json();
+  assert.strictEqual(fetchedUrls[0], "https://otakudesu.show/anime/blk-clver-s2-sub-indo/");
+  assert.deepStrictEqual(body.data.genres, ["Action", "Fantasy"]);
+  assert.strictEqual(body.data.episodes.length, 2);
+  assert.strictEqual(body.data.episodes[0].episodeNumber, 10);
+  assert.strictEqual(body.data.episodes[1].episodeNumber, 11);
+  assert.strictEqual(body.data.episodes[1].providerEpisodeUrl, "https://otakudesu.show/episode/blkclv-s2-episode-11-sub-indo/");
+
+  // Legacy otakudesu.blog episode URL is accepted and normalized to otakudesu.show
+  const epRes = await handler(
+    new Request("https://api.example.com/api/anime/otakudesu/episode?url=https%3A%2F%2Fotakudesu.blog%2Fepisode%2Fblkclv-s2-episode-11-sub-indo%2F")
+  );
+  assert.strictEqual(epRes.status, 200);
+  assert.strictEqual(fetchedUrls[1], "https://otakudesu.show/episode/blkclv-s2-episode-11-sub-indo/");
+});
